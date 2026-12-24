@@ -7,12 +7,7 @@
  * Substitute Algorithm. Для кожного методу наведено код до рефакторингу
  * (функції з суфіксом _before) і після рефакторингу (суфікс _after).
  * Функція main викликає обидві версії на однакових прикладах і показує,
- * що результати збігаються.
- *
- * Збірка та запуск:
- *   gcc -std=c99 -Wall -Wextra code-examples-refactoring-methods.c -o pract2
- *   ./pract2
- */
+ * що результати збігаються.*/
 #include <ctype.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -21,10 +16,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
-
-/* ======================================================================
- * 1 ДО РЕФАКТОРИНГУ — Replace Magic Number with Symbolic Constant
- * ====================================================================== */
+//1 ДО РЕФАКТОРИНГУ — Replace Magic Number with Symbolic Constant
 
 double sensor_to_celsius_before(int raw)
 {
@@ -40,9 +32,7 @@ int sensor_is_valid_before(int raw)
     return raw >= 0 && raw <= 4095;
 }
 
-/* ======================================================================
- * 1 ПІСЛЯ РЕФАКТОРИНГУ — Replace Magic Number with Symbolic Constant
- * ====================================================================== */
+ //1 ПІСЛЯ РЕФАКТОРИНГУ — Replace Magic Number with Symbolic Constant
 
 #define ADC_MAX         4095    /* найбільше значення 12-бітного АЦП */
 #define ADC_VREF_V      3.3     /* опорна напруга АЦП, В */
@@ -66,9 +56,7 @@ int sensor_is_valid_after(int raw)
     return raw >= 0 && raw <= ADC_MAX;
 }
 
-/* ======================================================================
- * 2 ДО РЕФАКТОРИНГУ — Remove Control Flag
- * ====================================================================== */
+ //2 ДО РЕФАКТОРИНГУ — Remove Control Flag
 
 int is_identifier_before(const char *s)
 {
@@ -86,9 +74,7 @@ int is_identifier_before(const char *s)
     return valid;
 }
 
-/* ======================================================================
- * 2 ПІСЛЯ РЕФАКТОРИНГУ — Remove Control Flag
- * ====================================================================== */
+ //2 ПІСЛЯ РЕФАКТОРИНГУ — Remove Control Flag
 
 int is_identifier_after(const char *s)
 {
@@ -101,9 +87,7 @@ int is_identifier_after(const char *s)
     return 1;
 }
 
-/* ======================================================================
- * 3 ДО РЕФАКТОРИНГУ — Substitute Algorithm
- * ====================================================================== */
+ //3 ДО РЕФАКТОРИНГУ — Substitute Algorithm
 
 int gcd_before(int a, int b)
 {
@@ -116,9 +100,7 @@ int gcd_before(int a, int b)
     return result;
 }
 
-/* ======================================================================
- * 3 ПІСЛЯ РЕФАКТОРИНГУ — Substitute Algorithm
- * ====================================================================== */
+ //3 ПІСЛЯ РЕФАКТОРИНГУ — Substitute Algorithm
 
 /* Найбільший спільний дільник (алгоритм Евкліда), a > 0, b > 0. */
 int gcd_after(int a, int b)
@@ -131,9 +113,7 @@ int gcd_after(int a, int b)
     return a;
 }
 
-/* ======================================================================
- * ДЕМОНСТРАЦІЯ: обидві версії на однакових прикладах
- * ====================================================================== */
+//    * ДЕМОНСТРАЦІЯ: обидві версії на однакових прикладах
 
 static const char *same(int equal)
 {
