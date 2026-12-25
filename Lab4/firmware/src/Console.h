@@ -32,4 +32,5 @@ private:
     Sensors& sensors_;
     Uploader& uploader_;
     String line_;
+    bool inEscape_ = false;
 };

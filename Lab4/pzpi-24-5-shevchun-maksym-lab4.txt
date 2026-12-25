@@ -545,53 +545,53 @@ IoT клієнт - це пристрій на базі мікроконтрол�
  67     return saved;
  68 }
 
-Файл firmware/src/Console.cpp, рядки 101-145:
+Файл firmware/src/Console.cpp, рядки 104-148:
 
-101 void Console::change(const std::string& key, const std::string& value) {
-102     const std::string error = fridge::applySetting(settings_, key, value);
-103     if (!error.empty()) {
-104         logLine("Помилка, %s: %s", key.c_str(), error.c_str());
-105         return;
-106     }
-107     monitor_.configure(settings_);
-108     uploader_.configure(settings_.network);
-109     logLine(storage::saveSettings(settings_)
-110                       ? "Збережено: %s"
-111                       : "Застосовано, але не збережено в пам'яті: %s",
-112                   key.c_str());
-113 }
-114
-115 void Console::tare() {
-116     const auto raw = sensors_.averageScale();
-117     if (!raw) {
-118         logLine("Датчик ваги не відповідає");
-119         return;
-120     }
-121     change("weight_zero", std::to_string(*raw));
-122 }
-123
-124 void Console::calibrateWeight(const String& argument) {
-125     const auto raw = sensors_.averageScale();
-126     if (!raw) {
-127         logLine("Датчик ваги не відповідає");
-128         return;
-129     }
-130     const auto scale = settings_.weight.scaleFor(*raw, argument.toFloat());
-131     if (!scale) {
-132         logLine("Спочатку виконайте tare, покладіть еталон і вкажіть його вагу");
-133         return;
-134     }
-135     change("weight_scale", std::to_string(*scale));
-136 }
-137
-138 void Console::calibrateTemperature(const String& argument) {
-139     const auto climate = sensors_.readClimate();
-140     if (!climate || argument.isEmpty()) {
-141         logLine("Вкажіть температуру за термометром, датчик має працювати");
-142         return;
-143     }
-144     change("temp_offset", std::to_string(argument.toFloat() - climate->temperature));
-145 }
+104 void Console::change(const std::string& key, const std::string& value) {
+105     const std::string error = fridge::applySetting(settings_, key, value);
+106     if (!error.empty()) {
+107         logLine("Помилка, %s: %s", key.c_str(), error.c_str());
+108         return;
+109     }
+110     monitor_.configure(settings_);
+111     uploader_.configure(settings_.network);
+112     logLine(storage::saveSettings(settings_)
+113                       ? "Збережено: %s"
+114                       : "Застосовано, але не збережено в пам'яті: %s",
+115                   key.c_str());
+116 }
+117
+118 void Console::tare() {
+119     const auto raw = sensors_.averageScale();
+120     if (!raw) {
+121         logLine("Датчик ваги не відповідає");
+122         return;
+123     }
+124     change("weight_zero", std::to_string(*raw));
+125 }
+126
+127 void Console::calibrateWeight(const String& argument) {
+128     const auto raw = sensors_.averageScale();
+129     if (!raw) {
+130         logLine("Датчик ваги не відповідає");
+131         return;
+132     }
+133     const auto scale = settings_.weight.scaleFor(*raw, argument.toFloat());
+134     if (!scale) {
+135         logLine("Спочатку виконайте tare, покладіть еталон і вкажіть його вагу");
+136         return;
+137     }
+138     change("weight_scale", std::to_string(*scale));
+139 }
+140
+141 void Console::calibrateTemperature(const String& argument) {
+142     const auto climate = sensors_.readClimate();
+143     if (!climate || argument.isEmpty()) {
+144         logLine("Вкажіть температуру за термометром, датчик має працювати");
+145         return;
+146     }
+147     change("temp_offset", std::to_string(argument.toFloat() - climate->temperature));
+148 }
 
 
 ДОДАТОК Д. ЖУРНАЛ ПЕРЕВІРКИ

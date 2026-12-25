@@ -20,7 +20,17 @@ bool Sensors::isDoorOpen() {
 }
 
 std::optional<float> Sensors::readScale() {
-    if (!scale_.is_ready()) return std::nullopt;
+    if (!scale_.is_ready()) {
+        // Датчик, що довго мовчить, перезапускається через вимкнення живлення.
+        if (++scaleMisses_ >= kMaxScaleMisses) {
+            scaleMisses_ = 0;
+            scale_.power_down();
+            delayMicroseconds(100);
+            scale_.power_up();
+        }
+        return std::nullopt;
+    }
+    scaleMisses_ = 0;
     return float(scale_.read());
 }
 

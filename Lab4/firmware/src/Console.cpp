@@ -23,7 +23,10 @@ String takeWord(String& text) {
 void Console::poll() {
     while (Serial.available()) {
         const char symbol = Serial.read();
-        if (symbol == '\n' || symbol == '\r') {
+        // Термінал додає до вставленого тексту керівні послідовності ESC[200~.
+        if (symbol == '\x1b' || inEscape_) {
+            inEscape_ = symbol != '~' && !isalpha(symbol);
+        } else if (symbol == '\n' || symbol == '\r') {
             line_.trim();
             if (line_.length()) execute(line_);
             line_ = "";

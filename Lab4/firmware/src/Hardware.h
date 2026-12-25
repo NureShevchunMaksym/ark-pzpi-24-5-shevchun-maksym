@@ -30,6 +30,8 @@ public:
 private:
     DHTesp climate_;
     HX711 scale_;
+    static constexpr int kMaxScaleMisses = 3;
+    int scaleMisses_ = 0;
     fridge::Debouncer door_;
 };
 
