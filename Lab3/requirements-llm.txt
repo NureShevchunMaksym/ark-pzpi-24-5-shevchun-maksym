@@ -1,0 +1,3 @@
+# Необов'язково: добір рецептів мовною моделлю (потрібен ключ ANTHROPIC_API_KEY).
+-r requirements.txt
+anthropic>=1.0

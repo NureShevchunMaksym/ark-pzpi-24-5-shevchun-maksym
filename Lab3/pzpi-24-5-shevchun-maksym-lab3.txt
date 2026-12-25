@@ -1,0 +1,845 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи № 3
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему «Розробка бізнес-логіки та функцій адміністрування
+серверної частини програмної системи»
+
+Тема проєкту: «Програмна система для моніторингу свіжості продуктів у холодильнику»
+
+Виконав: ст. гр. ПЗПІ-24-5 Шевчун М. В.
+Перевірив: ас. каф. ПІ Дашенков Д. С.
+
+Харків 2026
+
+
+МЕТА РОБОТИ
+
+Розробити бізнес-логіку та функції адміністрування серверної частини програмної системи для моніторингу свіжості продуктів у холодильнику, створити їх програмну реалізацію та перевірити її роботу.
+
+
+1 БУДОВА СЕРВЕРНОЇ ЧАСТИНИ
+
+Робота розвиває серверну частину, створену в лабораторній роботі № 2. Раніше сервер лише зберігав дані та надавав до них доступ. Тепер він сам виявляє порушення умов зберігання, визначає, які продукти слід використати першими, добирає рецепти та надає засоби адміністрування.
+
+Нову поведінку зосереджено в окремому рівні app/services між маршрутами API та рівнем доступу до даних. Маршрути перетворюють запит на виклик служби та формують відповідь, а служби не залежать від протоколу HTTP. Склад рівня наведено в таблиці 1.1.
+
+Таблиця 1.1 - Модулі рівня бізнес-логіки
+| Модуль | Призначення |
+| detection | Виявлення порушень R-01, R-02, R-03 за вимірюваннями |
+| monitoring | Узгодження журналу подій із вимірюваннями пристрою |
+| lifecycle | Строки придатності, правило R-04, стани партії |
+| priority | Обчислення пріоритету використання продуктів |
+| recipes, llm | Добір рецептів із каталогу та, за бажанням, мовною моделлю |
+| statistics | Показники холодильника за період |
+| settings | Параметри бізнес-логіки та власні пороги холодильника |
+| backup | Резервні копії та відновлення бази даних |
+| transfer | Експорт та імпорт довідників і налаштувань |
+
+Математичні функції (пошук порушень, інтегрування температури, обчислення пріоритету) не звертаються до бази даних. Завдяки цьому їх можна перевірити окремо на граничних значеннях, а служби лише готують для них дані.
+
+
+2 БІЗНЕС-ЛОГІКА
+
+
+2.1 Виявлення порушень умов зберігання
+
+Правила та початкові пороги відповідають розділу 2.2 документа Vision & Scope і наведені в таблиці 2.1. Користувач може задати власні пороги для кожного холодильника, а адміністратор - загальні.
+
+Таблиця 2.1 - Правила виявлення подій
+| Код | Порушення | Умова |
+| R-01 | Перевищення температури | Температура понад 5 °C не менше ніж 30 хвилин |
+| R-02 | Відкриті двері | Двері відчинені довше ніж 2 хвилини |
+| R-03 | Невідома зміна ваги | Вага на полиці змінилася більше ніж на 50 г, коли двері зачинені |
+| R-04 | Прострочення | Поточна дата пізніша за дату придатності |
+
+Для правил R-01 і R-02 сусідні вимірювання, у яких виконується умова, об’єднуються в проміжок. Проміжок завершується першим вимірюванням без порушення. Якщо перерва між вимірюваннями довша за 15 хвилин, проміжок також завершується: стан холодильника протягом перерви невідомий, тому система не вважає його порушенням. Для правила R-03 порівнюються два сусідні вимірювання із зачиненими дверима. Код функцій наведено в додатку В.
+
+Послідовність обробки пакета вимірювань показано на діаграмі діяльності (рисунок А.1), а взаємодію частин сервера - на діаграмі взаємодії (рисунок Б.1).
+
+
+2.2 Обробка запізнілих даних
+
+Після втрати зв’язку пристрій передає накопичені вимірювання із запізненням, іноді не за порядком. Якби сервер аналізував лише нові значення, журнал залежав би від черговості доставки. Тому клас EventMonitor знаходить останнє вимірювання без порушень, яке передує новим даним, і заново обчислює події після нього. Раніша частина журналу змінитися не може, тож повторно вона не обробляється.
+
+Кожна подія сервера має сталий ключ із коду правила, полиці та часу початку. Наявна подія оновлюється, нова додається, а подія, яку спростували запізнілі дані, видаляється. Якщо пристрій сам повідомив про те саме порушення, сервер не створює другого запису.
+
+
+2.3 Життєвий цикл партії
+
+Партія переходить зі стану «активна» у стан «використана», «списана» або «прострочена». Кожна зміна записується в журнал із часом і джерелом (користувач або сервер). Прострочену партію можна лише списати. Якщо користувач виправив помилкову дату придатності, партія повертається до активних.
+
+Фактичний строк придатності враховує відкриття упаковки: це менша з двох дат - вказаної на упаковці та дати відкриття, збільшеної на строк зберігання відкритого продукту для його категорії. Якщо дату не вказано, вона обчислюється за правилом категорії. Дата змінюється опівночі за часовим поясом користувача, а не сервера.
+
+Сервер перевіряє строки щохвилини, тому подія R-04 з’являється не пізніше ніж за хвилину, що відповідає критерію SC-3 документа Vision & Scope. Стан змінюється запитом UPDATE з умовою на поточний стан, тому дві одночасні перевірки не створять двох подій.
+
+
+2.4 Пріоритет використання продуктів
+
+Пріоритет партії - це число від 0 до 100, яке обчислюється за формулою
+
+P = min(100; Σ w·s),
+
+де w - вага правила, s - серйозність порушення. Серйозність безрозмірна: 0 означає відсутність порушення, 1 - типове порушення, 2 - найбільше значення. Документ Vision & Scope визначає ваги, а способи обчислення серйозності розроблено в цій роботі (таблиця 2.2).
+
+Таблиця 2.2 - Обчислення серйозності порушень
+| Правило | Вага | Серйозність | Пояснення |
+| R-04 | 50 | s = 1,2·3 / (3 + d); s = 2, якщо d < 0; s = 0, якщо d > 7 | d - кількість днів до кінця строку. Терміновість зростає гіперболічно |
+| R-01 | 30 | s = min(2; E / 10) | E - накопичене перевищення температури, °C·год |
+| R-02 | 10 | s = min(1; t / 30) | t - сумарний час відкритих дверей за добу, хв |
+| R-03 | 10 | s = min(1; m / 500) | m - найбільша зміна ваги на полиці партії за добу, г |
+
+Накопичене перевищення E є інтегралом різниці між температурою та найвищою допустимою температурою категорії продукту. Він обчислюється методом трапецій за вимірюваннями в межах подій R-01, отриманими після додавання партії. Тому дві години при 10 °C впливають сильніше, ніж пів години при 6 °C, а овочі, які витримують 8 °C, страждають менше за молоко.
+
+За значенням P партія отримує рівень: від 60 - використати сьогодні; від 35 до 60 - протягом 2 днів; від 15 до 35 - протягом тижня; менше 15 - звичайний порядок. Коефіцієнти для R-04 дібрано так, щоб без інших порушень рівень збігався зі своєю назвою: за 0 днів P = 60, за 2 дні P = 36, за 7 днів P = 18. Прострочена партія отримує окремий рівень: система радить перевірити продукт, але не робить висновку про його безпечність (обмеження LIM-1).
+
+Приклад. Молоко, придатне ще 2 дні, має P = 50·0,72 = 36. Після двох годин при 10 °C перевищення над межею 6 °C становить 8,33 °C·год, серйозність R-01 дорівнює 0,83, а її внесок - 25. Разом P = 61, і рівень змінюється з «протягом 2 днів» на «сьогодні». Відповідь сервера містить внесок кожного правила, тому користувач бачить причину поради.
+
+
+2.5 Добір рецептів
+
+Продукти різних виробників пов’язано з узагальненими інгредієнтами, наприклад «Молоко». Рецепт пропонується, лише якщо всі його інгредієнти є в достатній кількості та не прострочені. Рецепти впорядковано за середнім пріоритетом інгредієнтів, тому першими йдуть ті, що використовують найтерміновіші продукти.
+
+За бажанням користувача рецепт може скласти велика мовна модель. Вона отримує лише назви продуктів без даних користувача, а її відповідь приймається тільки тоді, коли всі названі продукти є в холодильнику. Якщо ключ доступу не задано, модель недоступна або відповідь неправильна, сервер використовує каталог. Роботу з моделлю перевірено на імітації відповідей мережі, без звернення до справжньої служби.
+
+
+2.6 Статистика
+
+Статистика містить найменшу, найбільшу та середню температуру, перевищення норми в градусо-годинах, кількість подій кожного виду й частку списаних продуктів. Середня температура зважується за часом, щоб період із частими вимірюваннями не мав переваги. Грами, мілілітри та штуки не можна додавати безпосередньо, тому частка списаного обчислюється в частках партій.
+
+
+3 ФУНКЦІЇ АДМІНІСТРУВАННЯ
+
+
+3.1 Керування користувачами
+
+Адміністратор переглядає та шукає облікові записи, змінює роль, блокує або видаляє користувача. Блокування одразу скасовує всі його сеанси. Власний обліковий запис адміністратор змінити не може, тому система не залишиться без адміністратора. Кожна успішна зміна автоматично потрапляє до журналу дій із зазначенням автора, адреси запиту та часу.
+
+
+3.2 Керування бізнес-логікою
+
+Пороги, ваги правил і межі рівнів змінюються без перезапуску сервера. Новий набір параметрів перевіряється як єдине ціле: наприклад, межа рівня «2 дні» не може перевищити межу рівня «сьогодні». Адміністратор також керує категоріями, правилами зберігання, продуктами, інгредієнтами та рецептами.
+
+
+3.3 Резервне копіювання
+
+Копія створюється засобами SQLite без зупинки сервера. Перед відновленням перевіряються цілісність файлу та відповідність його структури поточній, а поточний стан зберігається в окремій копії, тому помилкове відновлення можна скасувати. Після відновлення всі користувачі входять знову, оскільки копія може містити вже відкликані токени. Для інших СКБД сервер повідомляє, що слід використовувати їхні власні засоби. Роботу перевірено на SQLite; перехід на PostgreSQL і щоденне автоматичне копіювання, передбачені документом Vision & Scope, заплановано на етап розгортання.
+
+
+3.4 Експорт та імпорт
+
+Довідники й налаштування експортуються у файл JSON. Записи зіставляються за назвою або штрихкодом, а не за внутрішнім номером, тому файл можна перенести на інший сервер. Імпорт виконується в одній транзакції: у разі помилки база не змінюється. Повторний імпорт не створює дублікатів. Користувач може експортувати журнал подій свого холодильника у файл CSV.
+
+
+3.5 Локалізація та захист даних
+
+Повідомлення про події та поради формуються українською або англійською мовою. Час у файлі CSV подається в поясі користувача, а температура й вага в повідомленнях - у метричних або американських одиницях. Функції адміністрування доступні лише користувачам із роллю адміністратора. Захищений протокол HTTPS і сертифікати буде налаштовано під час розгортання в лабораторній роботі № 5.
+
+Код бізнес-логіки наведено в додатку В, код функцій адміністрування - у додатку Г.
+
+
+4 ЗМІНИ БАЗИ ДАНИХ ТА API
+
+До 13 наявних таблиць додано 7, разом 20 (таблиця 4.1). Таблицю подій доповнено джерелом, числовим значенням і посиланнями на холодильник, полицю та партію, а таблицю користувачів - часовим поясом, системою одиниць та ознакою активності.
+
+Таблиця 4.1 - Нові таблиці бази даних
+| Таблиця | Призначення |
+| ingredients | Узагальнені інгредієнти |
+| recipes | Рецепти двома мовами |
+| recipe_ingredients | Склад рецепта: інгредієнт, кількість, одиниця |
+| batch_status_changes | Журнал змін стану партій |
+| system_settings | Параметри бізнес-логіки, задані адміністратором |
+| refrigerator_thresholds | Власні пороги холодильника |
+| admin_actions | Журнал дій адміністраторів |
+
+Кількість операцій API зросла з 39 до 66. Нові операції наведено в додатку Д.
+
+
+5 ПЕРЕВІРКА РОБОТИ СЕРВЕРНОЇ ЧАСТИНИ
+
+Роботу перевірено 117 автоматизованими тестами; усі завершилися успішно. Розподіл тестів наведено в таблиці 5.1.
+
+Таблиця 5.1 - Автоматизовані тести
+| Файл | Кількість | Що перевірено |
+| test_detection.py | 11 | Правила R-01 - R-03 на граничних значеннях, перерви у вимірюваннях |
+| test_monitoring.py | 8 | Незалежність журналу від порядку доставки, виправлення подій, власні пороги, експорт CSV |
+| test_priority.py | 19 | Рівні, інтеграл температури, обмеження пріоритету, порядок партій, статистика |
+| test_lifecycle.py | 10 | Прострочення за часовим поясом, відкрита упаковка, журнал станів |
+| test_recipes.py | 13 | Добір рецептів, керування каталогом, відмови мовної моделі |
+| test_admin.py | 20 | Права доступу, блокування, параметри, експорт та імпорт, резервні копії |
+| Доповнені тести лабораторної роботи № 2 | 36 | Користувачі, довідник, партії, пристрій |
+
+Незалежність від порядку доставки перевірено так: 60 вимірювань із трьома порушеннями передано спочатку послідовно, а потім тричі у випадковому порядку пакетами різного розміру. Журнал подій щоразу був однаковий.
+
+Програма demo_client.py виконує сценарій із 13 кроків на запущеному сервері: по черзі діє як пристрій, користувач і адміністратор та порівнює код кожної відповіді з очікуваним. Сценарій виконано двічі поспіль на одній базі даних без помилок. Витяг із журналу наведено в додатку Е.
+
+
+6 ВІДЕОЗАПИС ПЕРЕВІРКИ
+
+Відеозапис демонстрації роботи серверної частини: [ВСТАВИТИ ПОСИЛАННЯ НА YOUTUBE]
+
+Хронологічний опис етапів перевірки наведено в описі відеозапису.
+
+
+ВИСНОВКИ
+
+У лабораторній роботі розроблено бізнес-логіку та функції адміністрування серверної частини. Сервер виявляє чотири види порушень умов зберігання, обчислює пріоритет використання продуктів з урахуванням строку придатності та накопиченого перегрівання, добирає рецепти з наявних продуктів і веде статистику.
+
+Журнал подій не залежить від порядку надходження даних, що важливо для пристрою з нестабільним зв’язком. Адміністратор керує користувачами, параметрами логіки та довідниками, створює резервні копії й переносить налаштування між серверами. Правильність роботи підтверджено автоматизованими тестами та сценарієм на запущеному сервері. Наступним кроком є розробка IoT клієнта, який передаватиме вимірювання серверу.
+
+
+ДОДАТОК А. ДІАГРАМА ДІЯЛЬНОСТІ
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок А.1 - Діаграма діяльності серверної частини під час обробки вимірювань
+
+
+ДОДАТОК Б. ДІАГРАМА ВЗАЄМОДІЇ
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок Б.1 - Діаграма взаємодії (послідовності) під час передавання вимірювань і перегляду пріоритетів
+
+
+ДОДАТОК В. КОД БІЗНЕС-ЛОГІКИ
+
+Файл app/services/detection.py, рядки 34-110:
+
+ 34 class Period:
+ 35     """Безперервний проміжок, у якому виконується умова порушення."""
+ 36
+ 37     samples: list[Sample]
+ 38     ended_at: datetime | None = None
+ 39
+ 40     @property
+ 41     def started_at(self) -> datetime:
+ 42         return self.samples[0].at
+ 43
+ 44     @property
+ 45     def last_seen_at(self) -> datetime:
+ 46         return self.ended_at or self.samples[-1].at
+ 47
+ 48     @property
+ 49     def minutes(self) -> float:
+ 50         return (self.last_seen_at - self.started_at) / timedelta(minutes=1)
+ 51
+ 52
+ 53 def find_periods(
+ 54     samples: Sequence[Sample],
+ 55     is_violated: Callable[[Sample], bool],
+ 56     max_gap: timedelta,
+ 57 ) -> list[Period]:
+ 58     """Об'єднує сусідні вимірювання з порушенням у проміжки.
+ 59
+ 60     Довга перерва у вимірюваннях завершує проміжок: стан холодильника
+ 61     протягом перерви невідомий, тому не вважається порушенням.
+ 62     """
+ 63     periods: list[Period] = []
+ 64     current: Period | None = None
+ 65     previous: Sample | None = None
+ 66     for sample in samples:
+ 67         if current and previous and sample.at - previous.at > max_gap:
+ 68             current.ended_at = previous.at
+ 69             current = None
+ 70         if is_violated(sample):
+ 71             if current is None:
+ 72                 current = Period([sample])
+ 73                 periods.append(current)
+ 74             else:
+ 75                 current.samples.append(sample)
+ 76         elif current is not None:
+ 77             current.ended_at = sample.at
+ 78             current = None
+ 79         previous = sample
+ 80     return periods
+ 81
+ 82
+ 83 def detect(
+ 84     samples: Sequence[Sample], limits: Thresholds, max_gap: timedelta
+ 85 ) -> list[Violation]:
+ 86     """Застосовує правила R-01, R-02 і R-03 до впорядкованих вимірювань."""
+ 87     violations = []
+ 88
+ 89     def is_hot(sample: Sample) -> bool:
+ 90         return sample.temperature > limits.temperature_limit
+ 91
+ 92     for period in find_periods(samples, is_hot, max_gap):
+ 93         if period.minutes >= limits.temperature_minutes:
+ 94             highest = max(sample.temperature for sample in period.samples)
+ 95             violations.append(_from_period("R-01", period, highest))
+ 96
+ 97     for period in find_periods(samples, lambda sample: sample.door_open, max_gap):
+ 98         if period.minutes > limits.door_minutes:
+ 99             violations.append(_from_period("R-02", period, period.minutes))
+100
+101     for before, after in pairwise(samples):
+102         if before.door_open or after.door_open or after.at - before.at > max_gap:
+103             continue
+104         for shelf_id in sorted(before.weights.keys() & after.weights.keys()):
+105             change = after.weights[shelf_id] - before.weights[shelf_id]
+106             if abs(change) > limits.weight_change_g:
+107                 violations.append(
+108                     Violation("R-03", before.at, after.at, after.at, change, shelf_id)
+109                 )
+110     return violations
+
+Файл app/services/monitoring.py, рядки 30-75:
+
+ 30     def refresh(self, since: datetime) -> None:
+ 31         """Оновлює події, на які могли вплинути дані від моменту since."""
+ 32         start = self._last_calm_moment(since)
+ 33         found = {
+ 34             self._key(violation): violation
+ 35             for violation in detect(self._samples(start), self.limits, self.max_gap)
+ 36             if not self._reported_by_device(violation)
+ 37         }
+ 38         for event in self._server_events(start):
+ 39             violation = found.pop(event.message_id, None)
+ 40             if violation is None:
+ 41                 self.db.delete(event)
+ 42             else:
+ 43                 event.ended_at = violation.ended_at
+ 44                 event.value = round(violation.value, 1)
+ 45         repository = TelemetryRepository(self.db)
+ 46         for key, violation in found.items():
+ 47             repository.add_once(
+ 48                 models.StorageEvent(
+ 49                     refrigerator_id=self.device.refrigerator_id,
+ 50                     device_id=self.device.id,
+ 51                     message_id=key,
+ 52                     source="server",
+ 53                     rule_code=violation.rule_code,
+ 54                     shelf_id=violation.shelf_id,
+ 55                     started_at=violation.started_at,
+ 56                     ended_at=violation.ended_at,
+ 57                     value=round(violation.value, 1),
+ 58                 )
+ 59             )
+ 60
+ 61     def _last_calm_moment(self, since: datetime) -> datetime | None:
+ 62         """Останнє вимірювання без порушень: раніше нього журнал не зміниться."""
+ 63         reading = models.Reading
+ 64         return self.db.scalar(
+ 65             select(reading.recorded_at)
+ 66             .where(
+ 67                 reading.device_id == self.device.id,
+ 68                 reading.recorded_at < since,
+ 69                 reading.sensor_ok,
+ 70                 reading.door_open.is_(False),
+ 71                 reading.temperature <= self.limits.temperature_limit,
+ 72             )
+ 73             .order_by(reading.recorded_at.desc())
+ 74             .limit(1)
+ 75         )
+
+Файл app/services/priority.py, рядки 63-107:
+
+ 63 def expiry_severity(days_left: int) -> float:
+ 64     """Зростає гіперболічно з наближенням дати придатності."""
+ 65     if days_left < 0:
+ 66         return MAX_SEVERITY
+ 67     if days_left > EXPIRY_HORIZON_DAYS:
+ 68         return 0.0
+ 69     return EXPIRY_LAST_DAY * EXPIRY_HALF_DAYS / (EXPIRY_HALF_DAYS + days_left)
+ 70
+ 71
+ 72 def degree_hours(points: Sequence[Point], limit: float, max_gap: timedelta) -> float:
+ 73     """Інтеграл перевищення температури за часом (метод трапецій), °C·год."""
+ 74     total = 0.0
+ 75     for (start, first), (end, second) in pairwise(points):
+ 76         if end - start > max_gap:
+ 77             continue
+ 78         excess = (max(0.0, first - limit) + max(0.0, second - limit)) / 2
+ 79         total += excess * ((end - start) / timedelta(hours=1))
+ 80     return total
+ 81
+ 82
+ 83 def merge_periods(periods: Sequence[Period]) -> list[Period]:
+ 84     """Об'єднує перетини, щоб не враховувати один час двічі."""
+ 85     merged: list[Period] = []
+ 86     for start, end in sorted(periods):
+ 87         if merged and start <= merged[-1][1]:
+ 88             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+ 89         else:
+ 90             merged.append((start, end))
+ 91     return merged
+ 92
+ 93
+ 94 def total_score(factors: Sequence[Factor]) -> float:
+ 95     return round(min(MAX_PRIORITY, sum(factor.points for factor in factors)), 1)
+ 96
+ 97
+ 98 def level_of(score: float, days_left: int, settings: SystemSettings) -> str:
+ 99     if days_left < 0:
+100         return "expired"
+101     if score >= settings.level_today:
+102         return "today"
+103     if score >= settings.level_soon:
+104         return "soon"
+105     if score >= settings.level_week:
+106         return "week"
+107     return "normal"
+
+Файл app/services/priority.py, рядки 132-190:
+
+132     def _evaluate(
+133         self,
+134         batch: models.Batch,
+135         events: list[models.StorageEvent],
+136         warm: list[list[Point]],
+137         now: datetime,
+138     ) -> Priority:
+139         localizer = Localizer.for_user(self.refrigerator.owner)
+140         expires_on = effective_expiry(batch)
+141         days_left = (expires_on - localizer.today(now)).days
+142         recent = [
+143             event
+144             for event in events
+145             if event.started_at >= max(now - RECENT, batch.added_at)
+146         ]
+147         settings = self.settings
+148         severities = [
+149             ("R-04", settings.weight_expiry, expiry_severity(days_left)),
+150             ("R-01", settings.weight_temperature, self._heat(batch, warm)),
+151             ("R-02", settings.weight_door, self._door(recent)),
+152             ("R-03", settings.weight_shelf, self._shelf(recent, batch.shelf_id)),
+153         ]
+154         factors = [Factor(*item) for item in severities if item[2] > 0]
+155         score = total_score(factors)
+156         level = level_of(score, days_left, settings)
+157         message = localizer.text(level, date=localizer.date(expires_on))
+158         return Priority(batch, expires_on, days_left, score, level, message, factors)
+159
+160     def _heat(self, batch: models.Batch, warm: list[list[Point]]) -> float:
+161         """Накопичене перевищення температури за весь час зберігання партії."""
+162         rule = storage_rule(batch.product, opened=batch.opened_at is not None)
+163         limit = self.limit if rule is None else float(rule.max_temperature)
+164         exposure = sum(
+165             degree_hours(
+166                 [point for point in points if point[0] >= batch.added_at],
+167                 limit,
+168                 self.max_gap,
+169             )
+170             for points in warm
+171         )
+172         return min(MAX_SEVERITY, exposure / EXPOSURE_NORM)
+173
+174     @staticmethod
+175     def _door(recent: list[models.StorageEvent]) -> float:
+176         minutes = sum(
+177             float(event.value or 0) for event in recent if event.rule_code == "R-02"
+178         )
+179         return min(1.0, minutes / DOOR_NORM_MINUTES)
+180
+181     @staticmethod
+182     def _shelf(recent: list[models.StorageEvent], shelf_id: int | None) -> float:
+183         changes = [
+184             abs(float(event.value or 0))
+185             for event in recent
+186             if event.rule_code == "R-03" and event.shelf_id == shelf_id
+187         ]
+188         if shelf_id is None or not changes:
+189             return 0.0
+190         return min(1.0, max(changes) / WEIGHT_NORM_G)
+
+Файл app/services/lifecycle.py, рядки 21-29:
+
+ 21 def effective_expiry(batch: models.Batch) -> date:
+ 22     """Остання дата придатності з урахуванням часу відкриття упаковки."""
+ 23     if batch.opened_at is None:
+ 24         return batch.expires_on
+ 25     rule = storage_rule(batch.product, opened=True)
+ 26     if rule is None:
+ 27         return batch.expires_on
+ 28     opened_on = local_date(batch.opened_at, batch.refrigerator.owner.timezone)
+ 29     return min(batch.expires_on, opened_on + timedelta(days=rule.shelf_life_days))
+
+Файл app/services/lifecycle.py, рядки 79-100:
+
+ 79     def _mark(self, batch: models.Batch, now: datetime) -> bool:
+ 80         if not self._is_expired(batch, now):
+ 81             return False
+ 82         # Умова на стан не дає двом одночасним перевіркам створити дві події.
+ 83         result = self.db.execute(
+ 84             update(models.Batch)
+ 85             .where(models.Batch.id == batch.id, models.Batch.status == "active")
+ 86             .values(status="expired")
+ 87         )
+ 88         if result.rowcount == 0:
+ 89             return False
+ 90         self.db.add(self._change(batch, "active", "expired", "server", now))
+ 91         self.db.add(
+ 92             models.StorageEvent(
+ 93                 refrigerator_id=batch.refrigerator_id,
+ 94                 batch_id=batch.id,
+ 95                 source="server",
+ 96                 rule_code="R-04",
+ 97                 started_at=now,
+ 98             )
+ 99         )
+100         return True
+
+Файл app/services/recipes.py, рядки 62-96:
+
+ 62     def _from_catalog(self) -> list[Suggestion]:
+ 63         stock = self._stock()
+ 64         query = select(models.Recipe).options(
+ 65             selectinload(models.Recipe.ingredients).joinedload(
+ 66                 models.RecipeIngredient.ingredient
+ 67             )
+ 68         )
+ 69         suggestions = [
+ 70             self._to_suggestion(recipe, stock)
+ 71             for recipe in self.db.scalars(query)
+ 72             if self._is_possible(recipe, stock)
+ 73         ]
+ 74         return sorted(suggestions, key=lambda item: (-item.score, item.name))
+ 75
+ 76     def _stock(self) -> dict[tuple[int, str], Stock]:
+ 77         stock: dict[tuple[int, str], Stock] = {}
+ 78         for item in self.available:
+ 79             product = item.batch.product
+ 80             if product.ingredient_id is None:
+ 81                 continue
+ 82             entry = stock.setdefault((product.ingredient_id, product.unit), Stock())
+ 83             entry.quantity += item.batch.quantity_left
+ 84             entry.priority = max(entry.priority, item.score)
+ 85         return stock
+ 86
+ 87     @staticmethod
+ 88     def _is_possible(
+ 89         recipe: models.Recipe, stock: dict[tuple[int, str], Stock]
+ 90     ) -> bool:
+ 91         """Усі інгредієнти мають бути в наявності в достатній кількості."""
+ 92         return bool(recipe.ingredients) and all(
+ 93             (entry := stock.get((item.ingredient_id, item.unit))) is not None
+ 94             and entry.quantity >= item.quantity
+ 95             for item in recipe.ingredients
+ 96         )
+
+
+ДОДАТОК Г. КОД ФУНКЦІЙ АДМІНІСТРУВАННЯ
+
+Файл app/api/deps.py, рядки 63-76:
+
+ 63 def log_admin_action(request: Request, db: Db, admin: AdminUser) -> Iterator[None]:
+ 64     """Перевіряє права та записує успішну зміну до журналу адміністрування."""
+ 65     admin_id = admin.id
+ 66     yield
+ 67     if request.method != "GET":
+ 68         # Після відновлення копії запису про цього адміністратора може не бути.
+ 69         author = db.get(models.User, admin_id)
+ 70         db.add(
+ 71             models.AdminAction(
+ 72                 user_id=author and author.id,
+ 73                 action=f"{request.method} {request.url.path}",
+ 74             )
+ 75         )
+ 76         db.commit()
+
+Файл app/api/v1/admin.py, рядки 38-42:
+
+ 38 def other_user(user_id: int, repo: Users, admin: AdminUser) -> models.User:
+ 39     """Заборона змінювати себе гарантує, що в системі лишиться адміністратор."""
+ 40     if user_id == admin.id:
+ 41         raise ConflictError("Адміністратор не може змінити власний обліковий запис")
+ 42     return repo.get(user_id)
+
+Файл app/api/v1/admin.py, рядки 68-73:
+
+ 68 def update_user(data: schemas.UserAdminUpdate, user: OtherUser, repo: Users, db: Db):
+ 69     if data.is_active is False:  # блокування одразу завершує всі сеанси
+ 70         db.execute(
+ 71             delete(models.AccessToken).where(models.AccessToken.user_id == user.id)
+ 72         )
+ 73     return repo.update(user, **data.model_dump(exclude_unset=True))
+
+Файл app/services/settings.py, рядки 62-84:
+
+ 62     def update(self, changes: dict[str, float]) -> SystemSettings:
+ 63         """Змінює передані параметри; набір перевіряється як єдине ціле."""
+ 64         settings = self.merged(changes)
+ 65         self.store(settings)
+ 66         self.db.commit()
+ 67         return settings
+ 68
+ 69     def merged(self, changes: dict[str, float]) -> SystemSettings:
+ 70         try:
+ 71             return SystemSettings(**(self.load().model_dump() | changes))
+ 72         except ValidationError as error:
+ 73             problem = error.errors()[0]
+ 74             field = problem["loc"][0] if problem["loc"] else "рівні"
+ 75             reason = problem.get("ctx", {}).get("error", problem["msg"])
+ 76             raise InvalidDataError(f"Налаштування, {field}: {reason}") from error
+ 77
+ 78     def store(self, settings: SystemSettings) -> None:
+ 79         rows = {row.name: row for row in self.db.scalars(select(models.SystemSetting))}
+ 80         for name, value in settings.model_dump().items():
+ 81             if name in rows:
+ 82                 rows[name].value = value
+ 83             else:
+ 84                 self.db.add(models.SystemSetting(name=name, value=value))
+
+Файл app/services/backup.py, рядки 30-103:
+
+ 30 class BackupService:
+ 31     def __init__(self, db: Session, directory: Path):
+ 32         self.db = db
+ 33         self.directory = directory
+ 34         if db.get_bind().dialect.name != "sqlite":
+ 35             raise UnavailableError("Для цієї СКБД використовуйте її власні засоби")
+ 36
+ 37     def create(self) -> BackupInfo:
+ 38         """Копіює базу засобами SQLite, не зупиняючи роботу сервера."""
+ 39         self.directory.mkdir(parents=True, exist_ok=True)
+ 40         path = self.directory / f"backup-{utc_now():%Y%m%d-%H%M%S-%f}.db"
+ 41         self.db.commit()
+ 42         with self._live_connection() as live, closing(sqlite3.connect(path)) as copy:
+ 43             live.backup(copy)
+ 44         return self._info(path)
+ 45
+ 46     def list(self) -> list[BackupInfo]:
+ 47         if not self.directory.is_dir():
+ 48             return []
+ 49         paths = [
+ 50             path
+ 51             for path in self.directory.iterdir()
+ 52             if NAME_PATTERN.fullmatch(path.name)
+ 53         ]
+ 54         return [self._info(path) for path in sorted(paths, reverse=True)]
+ 55
+ 56     def delete(self, name: str) -> None:
+ 57         self._path(name).unlink()
+ 58
+ 59     def restore(self, name: str) -> BackupInfo:
+ 60         """Відновлює базу; повертає копію стану, що був до відновлення.
+ 61
+ 62         Сеанси входу скасовуються: копія могла містити вже відкликані токени.
+ 63         """
+ 64         path = self._path(name)
+ 65         with closing(
+ 66             sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+ 67         ) as copy:
+ 68             self._check(copy)
+ 69             previous = self.create()
+ 70             self.db.expunge_all()
+ 71             with self._live_connection() as live:
+ 72                 copy.backup(live)
+ 73         self.db.execute(delete(models.AccessToken))
+ 74         self.db.commit()
+ 75         return previous
+ 76
+ 77     def _path(self, name: str) -> Path:
+ 78         """Перевірка назви не дає звернутися до файлів поза текою копій."""
+ 79         path = self.directory / name
+ 80         if not NAME_PATTERN.fullmatch(name) or not path.is_file():
+ 81             raise NotFoundError("Резервна копія: запис не знайдено")
+ 82         return path
+ 83
+ 84     @contextmanager
+ 85     def _live_connection(self) -> Iterator[sqlite3.Connection]:
+ 86         connection = self.db.get_bind().raw_connection()
+ 87         try:
+ 88             yield connection.driver_connection
+ 89         finally:
+ 90             connection.close()
+ 91
+ 92     @staticmethod
+ 93     def _check(copy: sqlite3.Connection) -> None:
+ 94         """Пошкоджена або несумісна копія не повинна замінити робочу базу."""
+ 95         try:
+ 96             is_valid = copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+ 97             for table in Base.metadata.sorted_tables:
+ 98                 rows = copy.execute(f"PRAGMA table_info({table.name})")
+ 99                 is_valid &= {row[1] for row in rows} == set(table.columns.keys())
+100         except sqlite3.DatabaseError:
+101             is_valid = False
+102         if not is_valid:
+103             raise ConflictError("Резервна копія пошкоджена або має іншу структуру")
+
+Файл app/services/transfer.py, рядки 88-108:
+
+ 88     def load(self, data: CatalogFile) -> ImportOut:
+ 89         """Додає та оновлює записи. У разі помилки база не змінюється."""
+ 90         try:
+ 91             self.settings.store(self.settings.merged(data.settings))
+ 92             categories = self._load_categories(data.categories)
+ 93             ingredients = self._load_ingredients(data.ingredients)
+ 94             self._load_products(data.products, categories, ingredients)
+ 95             self._load_recipes(data.recipes, ingredients)
+ 96             self.db.commit()
+ 97         except IntegrityError as error:
+ 98             self.db.rollback()
+ 99             raise ConflictError("Імпорт: назви або штрихкоди повторюються") from error
+100         except InvalidDataError:
+101             self.db.rollback()
+102             raise
+103         return ImportOut(
+104             categories=len(data.categories),
+105             ingredients=len(data.ingredients),
+106             products=len(data.products),
+107             recipes=len(data.recipes),
+108         )
+
+
+ДОДАТОК Д. НОВІ ОПЕРАЦІЇ ПРИКЛАДНОГО ПРОГРАМНОГО ІНТЕРФЕЙСУ
+
+Базова адреса: /api/v1. Доступ: «К» - токен користувача; «А» - токен адміністратора. У скороченому записі {id} - номер холодильника.
+
+Таблиця Д.1 - Нові операції
+| Метод | Адреса | Призначення | Доступ | Код |
+| GET | /ingredients | Отримати інгредієнти рецептів | К | 200 |
+| POST | /ingredients | Створити інгредієнт | А | 201 |
+| PUT | /ingredients/{ingredient_id} | Змінити інгредієнт | А | 200 |
+| DELETE | /ingredients/{ingredient_id} | Видалити інгредієнт, який не використовується в рецептах | А | 204 |
+| GET | /recipes | Отримати каталог рецептів | К | 200 |
+| POST | /recipes | Створити рецепт | А | 201 |
+| PUT | /recipes/{recipe_id} | Змінити рецепт | А | 200 |
+| DELETE | /recipes/{recipe_id} | Видалити рецепт | А | 204 |
+| GET | /batches/{batch_id}/history | Отримати журнал змін стану партії | К | 200 |
+| GET | /refrigerators/{id}/priorities | Дізнатися, які продукти використати першими | К | 200 |
+| GET | /refrigerators/{id}/recipes | Підібрати рецепти з наявних продуктів | К | 200 |
+| GET | /refrigerators/{id}/statistics | Отримати показники холодильника за період | К | 200 |
+| GET | /refrigerators/{id}/thresholds | Отримати чинні пороги виявлення подій | К | 200 |
+| PUT | /refrigerators/{id}/thresholds | Задати власні пороги холодильника | К | 200 |
+| GET | /refrigerators/{id}/events.csv | Експортувати журнал подій у CSV | К | 200 |
+| GET | /admin/users | Отримати користувачів | А | 200 |
+| PATCH | /admin/users/{user_id} | Змінити роль або заблокувати користувача | А | 200 |
+| DELETE | /admin/users/{user_id} | Видалити користувача і його дані | А | 204 |
+| GET | /admin/settings | Отримати параметри бізнес-логіки | А | 200 |
+| PATCH | /admin/settings | Змінити параметри бізнес-логіки | А | 200 |
+| GET | /admin/export | Експортувати довідники та налаштування | А | 200 |
+| POST | /admin/import | Імпортувати довідники та налаштування | А | 200 |
+| GET | /admin/backups | Отримати список резервних копій | А | 200 |
+| POST | /admin/backups | Створити резервну копію | А | 201 |
+| POST | /admin/backups/{name}/restore | Відновити базу з резервної копії | А | 200 |
+| DELETE | /admin/backups/{name} | Видалити резервну копію | А | 204 |
+| GET | /admin/actions | Отримати журнал дій адміністраторів | А | 200 |
+
+
+ДОДАТОК Е. ЖУРНАЛ ПЕРЕВІРКИ
+
+Наведено витяг із журналу програми demo_client.py. Знак «>» позначає запит, знак «<» - код відповіді. Перед назвою продукту вказано його пріоритет, нижче - внесок кожного правила.
+
+Пріоритети: враховано лише строк придатності:
+
+  1 > GET /refrigerators/1/priorities
+  2 < 200
+  3   100.0  Йогурт         Строк придатності минув 24.12.2026, перевірте продукт
+  4          R-04: 100.0
+  5    36.0  Молоко 2,5 %   Використати протягом 2 днів
+  6          R-04: 36.0
+  7    20.0  Яйця С1        Використати протягом тижня
+  8          R-04: 20.0
+  9     0.0  Помідори чері  Звичайний порядок
+ 10          порушень немає
+
+Правило R-01: дві години при 10 °C:
+
+  1 > POST /device/readings
+  2 < 200
+  3   прийнято 21, повторних 0
+  4 > GET /refrigerators/1/events
+  5 < 200
+  6   R-04  Строк придатності минув: Йогурт
+  7   R-01  Температура перевищила норму, найвище значення 10,0 °C
+  8
+  9 Пріоритети після перегрівання:
+ 10 > GET /refrigerators/1/priorities
+ 11 < 200
+ 12   100.0  Йогурт         Строк придатності минув 24.12.2026, перевірте продукт
+ 13          R-04: 100.0 + R-01: 25.0
+ 14    61.0  Молоко 2,5 %   Використати сьогодні
+ 15          R-04: 36.0 + R-01: 25.0
+ 16    32.5  Яйця С1        Використати протягом тижня
+ 17          R-04: 20.0 + R-01: 12.5
+ 18    12.5  Помідори чері  Звичайний порядок
+ 19          R-01: 12.5
+
+Втрата зв’язку: запізнілі та повторні вимірювання:
+
+  1 > POST /device/readings
+  2 < 200
+  3   прийнято 3, повторних 0
+  4 > POST /device/readings
+  5 < 200
+  6   прийнято 0, повторних 3
+  7 > GET /refrigerators/1/events
+  8 < 200
+  9   R-04  Строк придатності минув: Йогурт
+ 10   R-02  Двері відчинені 4 хв
+ 11   R-01  Температура перевищила норму, найвище значення 10,0 °C
+
+Правило R-04: прострочений продукт:
+
+  1 > GET /batches/4
+  2 < 200
+  3 Стан партії: expired
+  4 > POST /batches/4/consumptions
+  5 < 409
+  6   Партія неактивна або залишок менший за вказаний
+  7 > POST /batches/4/consumptions
+  8 < 201
+  9 > GET /batches/4/history
+ 10 < 200
+ 11   active -> expired (server)
+ 12   expired -> discarded (user)
+
+Рецепти з наявних продуктів:
+
+  1 > GET /refrigerators/1/recipes
+  2 < 200
+  3    55.0  Омлет: Збийте яйця з молоком, посоліть і смажте під кришкою 5 хвилин.
+
+Адміністратор змінює вагу правила R-01:
+
+  1 > GET /admin/settings
+  2 < 403
+  3   Дія доступна лише адміністратору
+  4 > PATCH /admin/settings
+  5 < 200
+  6   weight_temperature = 10
+  7 > GET /refrigerators/1/priorities
+  8 < 200
+  9    52.7  Молоко 2,5 %   Використати протягом 2 днів
+ 10          R-04: 36.0 + R-01: 8.3 + R-02: 1.3 + R-03: 7.0
+ 11    32.5  Яйця С1        Використати протягом тижня
+ 12          R-04: 20.0 + R-01: 4.2 + R-02: 1.3 + R-03: 7.0
+ 13    12.5  Помідори чері  Звичайний порядок
+ 14          R-01: 4.2 + R-02: 1.3 + R-03: 7.0
+ 15 > PATCH /admin/settings
+ 16 < 200
+ 17   weight_temperature = 30
+ 18 > PATCH /admin/settings
+ 19 < 422
+ 20   Налаштування, рівні: Межі рівнів мають зростати: week < soon < today
+
+Резервна копія та відновлення:
+
+  1 > POST /admin/backups
+  2 < 201
+  3   backup-20261225-052341-685191.db, 258048 байтів
+  4 > GET /admin/users?email=demo-3e18a0@example.com
+  5 < 200
+  6 Користувача видалено помилково:
+  7 > DELETE /admin/users/2
+  8 < 204
+  9 > POST /admin/backups/backup-20261225-052341-685191.db/restore
+ 10 < 200
+ 11 Після відновлення всі входять знову:
+ 12 > GET /users/me
+ 13 < 401
+ 14   Токен недійсний або строк його дії минув
+ 15 > GET /users/me
+ 16 < 200
+ 17   Відновлено: demo-3e18a0@example.com
+ 18 Журнал дій адміністраторів:
+ 19 > GET /admin/actions?limit=5
+ 20 < 200
+ 21   2026-12-25T05:23:41  POST /api/v1/admin/backups/backup-20261225-052341-685191.db/restore
+ 22   2026-12-25T05:23:41  POST /api/v1/admin/import
+ 23   2026-12-25T05:23:41  PATCH /api/v1/admin/users/2
+ 24   2026-12-25T05:23:41  PATCH /api/v1/admin/users/2
+ 25   2026-12-25T05:23:41  PATCH /api/v1/admin/settings
