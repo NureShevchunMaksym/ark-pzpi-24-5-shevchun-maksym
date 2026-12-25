@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "author": "Maksym Shevchun",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-dht22", "id": "climate", "top": -120, "left": 150, "attrs": { "temperature": "4", "humidity": "60" } },
+    { "type": "wokwi-slide-switch", "id": "door", "top": 100, "left": 290, "attrs": { "value": "" } },
+    { "type": "wokwi-hx711", "id": "scale", "top": 180, "left": 190, "attrs": { "type": "5kg" } },
+    { "type": "board-ssd1306", "id": "screen", "top": -60, "left": 290, "attrs": { "i2cAddress": "0x3c" } },
+    { "type": "wokwi-led", "id": "alarm", "top": 40, "left": -130, "attrs": { "color": "red" } },
+    { "type": "wokwi-led", "id": "network", "top": 40, "left": -190, "attrs": { "color": "blue" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 130, "left": -140, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r2", "top": 130, "left": -200, "rotate": 90, "attrs": { "value": "220" } }
+  ],
+  "connections": [
+    ["esp:TX", "$serialMonitor:RX", "", []],
+    ["esp:RX", "$serialMonitor:TX", "", []],
+    ["climate:VCC", "esp:3V3", "red", []],
+    ["climate:SDA", "esp:15", "green", []],
+    ["climate:GND", "esp:GND.2", "black", []],
+    ["door:1", "esp:GND.2", "black", []],
+    ["door:2", "esp:4", "orange", []],
+    ["scale:VCC", "esp:3V3", "red", []],
+    ["scale:DT", "esp:16", "blue", []],
+    ["scale:SCK", "esp:17", "purple", []],
+    ["scale:GND", "esp:GND.3", "black", []],
+    ["screen:VCC", "esp:3V3", "red", []],
+    ["screen:GND", "esp:GND.2", "black", []],
+    ["screen:SCL", "esp:22", "gold", []],
+    ["screen:SDA", "esp:21", "cyan", []],
+    ["alarm:A", "esp:25", "red", []],
+    ["alarm:C", "r1:1", "black", []],
+    ["r1:2", "esp:GND.1", "black", []],
+    ["network:A", "esp:26", "blue", []],
+    ["network:C", "r2:1", "black", []],
+    ["r2:2", "esp:GND.1", "black", []]
+  ]
+}
