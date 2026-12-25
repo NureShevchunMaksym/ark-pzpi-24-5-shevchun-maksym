@@ -1,0 +1,1038 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи № 2
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему «Розробка бази даних для серверної частини програмної системи
+та прикладного програмного інтерфейсу (API)»
+
+Тема проєкту: «Програмна система для моніторингу свіжості продуктів у холодильнику»
+
+Виконав: ст. гр. ПЗПІ-24-5 Шевчун М. В.
+
+Харків 2026
+
+
+МЕТА РОБОТИ
+
+Спроєктувати та реалізувати базу даних і прикладний програмний інтерфейс (API) серверної частини програмної системи для моніторингу свіжості продуктів у холодильнику, а також перевірити взаємодію серверної частини з базою даних і клієнтами.
+
+
+1 БУДОВА ПРОГРАМНОЇ СИСТЕМИ
+
+Система складається із серверної частини, бази даних, мобільного клієнта для Android та пристрою на базі мікроконтролера ESP32, який установлюють у холодильнику. Клієнти не звертаються до бази даних безпосередньо: увесь обмін відбувається через API серверної частини. Будову системи наведено на рисунку 1.1.
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок 1.1 – Будова програмної системи
+
+Серверну частину поділено на рівні. Маршрути API приймають запит і формують відповідь; рівень перевірки доступу визначає користувача або пристрій; рівень доступу до даних виконує операції з базою; ORM-моделі описують таблиці. Кожен рівень звертається лише до нижчих рівнів, тому зміна способу зберігання даних не потребує зміни маршрутів.
+
+Для реалізації обрано мову Python 3.12, оскільки вона дає змогу стисло описати моделі даних. Бібліотека FastAPI перевіряє вхідні дані за описаними типами та автоматично створює специфікацію у форматі OpenAPI. Бібліотека SQLAlchemy 2 забезпечує об’єктно-реляційне відображення (ORM) і не прив’язує програму до однієї системи керування базами даних (СКБД).
+
+Прототип працює із СКБД SQLite, яка не потребує окремого сервера. Для розгортання передбачено PostgreSQL: адресу бази задають змінною середовища DATABASE_URL. У межах цієї роботи програму перевірено із SQLite; перевірку з PostgreSQL і налаштування захищеного протоколу HTTPS буде виконано під час розгортання системи.
+
+У цій роботі реалізовано зберігання даних і доступ до них. Автоматичне виявлення порушень умов зберігання, обчислення пріоритету продуктів та добір рецептів належать до бізнес-логіки, яку буде розроблено в лабораторній роботі № 3.
+
+
+2 ПРЕЦЕДЕНТИ СЕРВЕРНОЇ ЧАСТИНИ
+
+Із серверною частиною взаємодіють три дійові особи: користувач, адміністратор і пристрій ESP32. Діаграму прецедентів наведено на рисунку А.1 (додаток А). Дійові особи мають такі можливості:
+
+– користувач керує власним обліковим записом, холодильниками, полицями та партіями продуктів, фіксує використання продуктів і переглядає дані, отримані від пристрою;
+– адміністратор успадковує можливості користувача та додатково веде довідник: категорії, правила зберігання і продукти;
+– пристрій передає вимірювання та події. Обидва прецеденти включають перевірку ключа пристрою та відхилення повторних повідомлень.
+
+Усі прецеденти користувача, крім реєстрації та входу, потребують чинного токена доступу. Користувач має доступ лише до власних холодильників і пов’язаних із ними даних.
+
+
+3 ПРОЄКТУВАННЯ БАЗИ ДАНИХ
+
+
+3.1 Сутності та зв’язки
+
+Модель даних містить 13 сутностей. ER-діаграму наведено на рисунку Б.1 (додаток Б), призначення сутностей – у таблиці 3.1.
+
+Таблиця 3.1 – Сутності предметної області
+| Сутність | Таблиця | Призначення |
+| Користувач | users | Обліковий запис, роль і мова інтерфейсу |
+| Токен доступу | access_tokens | Чинні сеанси роботи користувача |
+| Холодильник | refrigerators | Холодильник, що належить користувачу |
+| Полиця | shelves | Місце зберігання та зважування продуктів |
+| Пристрій | devices | Пристрій ESP32, установлений у холодильнику |
+| Категорія | categories | Група продуктів зі спільними умовами зберігання |
+| Правило зберігання | storage_rules | Допустима температура і строк для закритої або відкритої упаковки |
+| Продукт | products | Запис довідника з назвою та штрихкодом |
+| Партія | batches | Конкретна покупка продукту з кількістю та датою придатності |
+| Використання | consumptions | Факт використання або списання частини партії |
+| Вимірювання | readings | Показники датчиків у певний момент часу |
+| Вага на полиці | weight_readings | Вага на окремій полиці в межах вимірювання |
+| Подія | storage_events | Зафіксоване порушення умов зберігання |
+
+Продукт і партію розділено, оскільки назва та штрихкод спільні для всіх покупок, а кількість і дата придатності в кожної покупки свої. Один холодильник обслуговує не більше ніж один пристрій, що відповідає обмеженню LIM-5 документа Vision & Scope.
+
+
+3.2 Нормалізація
+
+Перша нормальна форма (1НФ) вимагає атомарних значень. Одне вимірювання може містити вагу для кількох полиць, тому ці значення винесено в окрему таблицю weight_readings, а не записано списком в одному полі.
+
+Друга нормальна форма (2НФ) вимагає залежності неключових атрибутів від усього ключа. Усі таблиці мають простий первинний ключ id. Природні складені ключі також перевірено: наприклад, у таблиці storage_rules температура та строк залежать від пари «категорія, стан упаковки», а назва категорії залежить лише від категорії, тому зберігається в таблиці categories.
+
+Третя нормальна форма (3НФ) забороняє транзитивні залежності. Партія містить посилання на продукт, а продукт – на категорію; назву продукту й категорію в партії не повторено. Власника партії визначають через холодильник.
+
+Залишок партії (quantity_left) можна обчислити з початкової кількості та записів про використання. Це свідоме відхилення від принципу відсутності похідних даних: збережений залишок дає змогу однією умовою в запиті заборонити надмірне списання. Узгодженість забезпечено тим, що залишок і запис про використання змінюються в одній транзакції.
+
+
+3.3 Структура бази даних
+
+Діаграму структури бази даних наведено на рисунку В.1 (додаток В). Цілісність даних підтримує сама СКБД за допомогою обмежень, основні з яких наведено в таблиці 3.2.
+
+Таблиця 3.2 – Основні обмеження цілісності
+| Обмеження | Призначення |
+| CHECK для quantity_left | Залишок не менший за нуль і не більший за початкову кількість |
+| CHECK для temperature, humidity | Показники в межах від мінус 30 до плюс 50 °C і від 0 до 100 % |
+| UNIQUE (device_id, message_id) | Повторне повідомлення пристрою не створює дубліката |
+| UNIQUE (refrigerator_id) у devices | Не більше ніж один пристрій на холодильник |
+| UNIQUE (category_id, package_state) | Одне правило для кожного стану упаковки |
+| ON DELETE CASCADE | Разом з обліковим записом видаляються всі пов’язані дані |
+| ON DELETE RESTRICT | Заборона видаляти продукт або категорію, які використовуються |
+| ON DELETE SET NULL | Після видалення полиці партія залишається в обліку |
+
+Індекси створено для зовнішніх ключів і типових запитів: добору активних партій за датою придатності та перегляду вимірювань за період. Час зберігається в UTC, а часовий пояс користувача враховує клієнт.
+
+СКБД SQLite зберігає тип NUMERIC як число з рухомою комою. Під час перевірки це призвело до помилки: після кількох дробових списань партію не вдавалося списати до нуля. Тому створено тип ExactQuantity, який у SQLite зберігає кількість цілим числом тисячних часток, а в інших СКБД використовує NUMERIC(10,3).
+
+
+4 ФУНКЦІЇ РОБОТИ З БАЗОЮ ДАНИХ
+
+Функції роботи з базою даних реалізовано за допомогою ORM. Повний код рівня доступу до даних наведено в додатку Г. Узагальнений клас Repository (файл app/repositories/base.py, рядки 15–63) містить операції створення, читання, оновлення та видалення, спільні для всіх сутностей, що усуває повторення коду.
+
+Порушення обмеження бази даних перетворюється на помилку прикладного рівня з кодом 409 (рядки 55–63), тому клієнт отримує зрозуміле повідомлення, а незавершені зміни скасовуються.
+
+Найважливішою є операція списання частини партії (файл app/repositories/batches.py, рядки 39–70). Перевірка залишку та його зменшення виконуються одним запитом UPDATE:
+
+ 47         result = self.db.execute(
+ 48             update(models.Batch)
+ 49             .where(
+ 50                 models.Batch.id == batch.id,
+ 51                 models.Batch.status == "active",
+ 52                 models.Batch.quantity_left >= quantity,
+ 53             )
+ 54             .values(quantity_left=models.Batch.quantity_left - quantity)
+ 55             .execution_options(synchronize_session=False)
+ 56         )
+ 57         if result.rowcount == 0:
+ 58             self.db.rollback()
+ 59             raise ConflictError("Партія неактивна або залишок менший за вказаний")
+
+Якщо читати залишок і записувати нове значення окремими запитами, то два одночасні звернення могли б списати більше, ніж є в партії. Умова в UPDATE усуває таку можливість. Коли залишок досягає нуля, партія отримує стан «використана» або «списана».
+
+Дані пристрою зберігає функція add_once (файл app/repositories/telemetry.py, рядки 18–38). Вона пропускає повідомлення, яке вже надходило, а точка збереження дає змогу відхилити один запис без скасування всього пакета.
+
+
+5 ПРИКЛАДНИЙ ПРОГРАМНИЙ ІНТЕРФЕЙС
+
+
+5.1 Вибір типу інтерфейсу
+
+Обрано архітектурний стиль REST із передаванням даних у форматі JSON. Він відповідає предметній області, у якій переважають операції над окремими ресурсами, і його легко реалізувати як на Android, так і на ESP32. GraphQL ускладнив би програму мікроконтролера без помітної користі, а gRPC потребував би додаткових бібліотек на пристрої.
+
+
+5.2 Автентифікація та захист даних
+
+Користувач після входу отримує токен, який передає в заголовку Authorization. Пристрій під час реєстрації отримує окремий ключ і передає його в заголовку X-Device-Key. Ключ показується лише один раз. Пристрій не має доступу до даних користувача, а користувач не може надсилати вимірювання від імені пристрою.
+
+Паролі зберігаються як результат функції scrypt із випадковою сіллю, токени та ключі – як хеш SHA-256. На запит до чужого холодильника сервер відповідає кодом 404, щоб не розкривати факт існування запису.
+
+
+5.3 Ресурси інтерфейсу
+
+Інтерфейс містить 39 операцій: 13 GET, 12 POST, 5 PUT, 2 PATCH і 7 DELETE. Усі адреси починаються з /api/v1. Групи ресурсів наведено в таблиці 5.1, повну специфікацію – у додатку Е, приклади обміну – у додатку Ж.
+
+Таблиця 5.1 – Групи ресурсів
+| Група | Адреси | Операцій | Призначення |
+| Користувачі | /auth, /users/me | 6 | Реєстрація, вхід, обліковий запис |
+| Довідник | /categories, /products | 10 | Категорії, правила зберігання, продукти |
+| Холодильники | /refrigerators | 14 | Холодильники, полиці, пристрій, перегляд вимірювань і подій |
+| Партії | /refrigerators/{id}/batches, /batches | 7 | Партії продуктів та облік використання |
+| Пристрій | /device | 2 | Приймання вимірювань і подій від ESP32 |
+
+Помилки прикладного рівня мають спільний формат: поле code містить сталий код, за яким клієнт добирає повідомлення мовою користувача, а поле detail – пояснення українською мовою. Приклад відповіді:
+
+  1 {"code": "conflict", "detail": "Партія неактивна або залишок менший за вказаний"}
+
+Якщо вхідні дані не відповідають описаним типам, сервер повертає код 422 і перелік неправильних полів.
+
+
+5.4 Взаємодія з клієнтами
+
+Код, який приймає дані пристрою, наведено в додатку Д (файл app/api/v1/device.py). Пристрій накопичує вимірювання під час відсутності мережі та надсилає їх пакетом до 500 записів. Кожне вимірювання перевіряється окремо (рядки 14–27), а у відповіді вказано кількість прийнятих і повторних записів та причини відхилення (рядки 30–63). Завдяки цьому одне помилкове значення не блокує передавання решти буфера.
+
+Повторне передавання безпечне: якщо відповідь сервера загубилася, пристрій надсилає той самий пакет ще раз, і дублікати не створюються. Взаємодію з мобільним клієнтом показано на прикладі фіксування використання продукту:
+
+ 96 def create_consumption(
+ 97     data: schemas.ConsumptionIn, batch: OwnedBatch, user: CurrentUser, db: Db
+ 98 ):
+ 99     return BatchRepository(db).consume(batch, user.id, data.quantity, data.kind)
+
+Права доступу перевіряються до виконання функції: параметр OwnedBatch передає партію лише тоді, коли вона належить поточному користувачу. Тому сама функція містить тільки виклик рівня доступу до даних.
+
+
+6 ПЕРЕВІРКА РОБОТИ СЕРВЕРНОЇ ЧАСТИНИ
+
+Серверну частину перевірено двома способами. Автоматизовані тести виконують запити до API з окремою базою даних у пам’яті для кожного тесту. Усі 35 тестів завершилися успішно; їх розподіл наведено в таблиці 6.1.
+
+Таблиця 6.1 – Автоматизовані тести
+| Файл | Кількість | Що перевірено |
+| test_users.py | 6 | Реєстрація, вхід, скасування токена, зберігання хешів, каскадне видалення даних |
+| test_catalog.py | 6 | Операції з довідником, права адміністратора, унікальність штрихкоду, заборона видаляти використані записи |
+| test_batches.py | 12 | Холодильники, полиці та партії, точність дробових кількостей, надмірне й одночасне списання, ізоляція даних користувачів |
+| test_device.py | 11 | Ключ пристрою, вимірювання, повторні та помилкові повідомлення, події, часові пояси |
+
+Другий спосіб – програма demo_client.py, яка звертається до запущеного сервера мережею та по черзі діє як мобільний клієнт і пристрій. Вона порівнює код кожної відповіді з очікуваним і зупиняється в разі розбіжності. Сценарій з десяти кроків виконано двічі поспіль на одній базі даних без помилок.
+
+Під час перевірки виявлено та виправлено дві помилки: неточне зберігання дробової кількості в SQLite, описане в підрозділі 3.3, і повернення часу в поясі клієнта замість UTC одразу після запису.
+
+
+7 ВІДЕОЗАПИС ПЕРЕВІРКИ
+
+Відеозапис демонстрації роботи серверної частини: [ВСТАВИТИ ПОСИЛАННЯ НА YOUTUBE]
+
+Хронологічний опис етапів перевірки наведено в описі відеозапису.
+
+
+ВИСНОВКИ
+
+У лабораторній роботі спроєктовано базу даних із 13 таблиць, приведену до третьої нормальної форми, та реалізовано прикладний програмний інтерфейс із 39 операцій. Створено діаграму прецедентів, ER-діаграму та діаграму структури бази даних.
+
+Правила цілісності закріплено на рівні СКБД, а списання продуктів і приймання даних пристрою залишаються правильними за одночасних і повторних запитів. Роботу серверної частини підтверджено 35 автоматизованими тестами та сценарієм взаємодії з двома видами клієнтів. Отриманий результат є основою для реалізації бізнес-логіки в наступній лабораторній роботі.
+
+
+ДОДАТОК А. ДІАГРАМА ПРЕЦЕДЕНТІВ
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок А.1 – Діаграма прецедентів серверної частини
+
+
+ДОДАТОК Б. ER-ДІАГРАМА
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок Б.1 – ER-діаграма даних системи
+
+
+ДОДАТОК В. ДІАГРАМА СТРУКТУРИ БАЗИ ДАНИХ
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок В.1 – Структура бази даних (PK – первинний ключ, FK – зовнішній ключ, UQ – унікальне поле, * – необов’язкове поле)
+
+
+ДОДАТОК Г. КОД ВЗАЄМОДІЇ СЕРВЕРНОЇ ЧАСТИНИ З БАЗОЮ ДАНИХ
+
+Файл app/repositories/base.py:
+
+  1 """Спільні функції роботи з базою даних."""
+  2
+  3 from typing import Generic, TypeVar
+  4
+  5 from sqlalchemy import Select, select
+  6 from sqlalchemy.exc import IntegrityError
+  7 from sqlalchemy.orm import Session
+  8
+  9 from app.core.errors import ConflictError, NotFoundError
+ 10 from app.db.base import Base
+ 11
+ 12 ModelT = TypeVar("ModelT", bound=Base)
+ 13
+ 14
+ 15 class Repository(Generic[ModelT]):
+ 16     """Спільні операції створення, читання, оновлення та видалення."""
+ 17
+ 18     def __init__(self, db: Session, model: type[ModelT], title: str):
+ 19         self.db = db
+ 20         self.model = model
+ 21         self.title = title
+ 22
+ 23     def create(self, **values) -> ModelT:
+ 24         entity = self.model(**values)
+ 25         self.db.add(entity)
+ 26         self._commit()
+ 27         self.db.refresh(entity)
+ 28         return entity
+ 29
+ 30     def get(self, entity_id: int) -> ModelT:
+ 31         entity = self.db.get(self.model, entity_id)
+ 32         if entity is None:
+ 33             raise NotFoundError(f"{self.title}: запис не знайдено")
+ 34         return entity
+ 35
+ 36     def find(self, *conditions) -> ModelT | None:
+ 37         return self.db.scalar(select(self.model).where(*conditions))
+ 38
+ 39     def list(self, *conditions, order_by=None, limit=100, offset=0) -> list[ModelT]:
+ 40         query: Select = select(self.model).where(*conditions)
+ 41         query = query.order_by(self.model.id if order_by is None else order_by)
+ 42         return list(self.db.scalars(query.limit(limit).offset(offset)))
+ 43
+ 44     def update(self, entity: ModelT, **values) -> ModelT:
+ 45         for field, value in values.items():
+ 46             setattr(entity, field, value)
+ 47         self._commit()
+ 48         self.db.refresh(entity)
+ 49         return entity
+ 50
+ 51     def delete(self, entity: ModelT) -> None:
+ 52         self.db.delete(entity)
+ 53         self._commit()
+ 54
+ 55     def _commit(self) -> None:
+ 56         """Фіксує зміни; порушення обмежень БД перетворює на помилку 409."""
+ 57         try:
+ 58             self.db.commit()
+ 59         except IntegrityError as error:
+ 60             self.db.rollback()
+ 61             raise ConflictError(
+ 62                 f"{self.title}: порушено унікальність або зв'язок даних"
+ 63             ) from error
+
+Файл app/repositories/batches.py:
+
+  1 """Функції роботи з партіями продуктів."""
+  2
+  3 from datetime import date
+  4 from decimal import Decimal
+  5
+  6 from sqlalchemy import select, update
+  7 from sqlalchemy.orm import Session
+  8
+  9 from app import models
+ 10 from app.core.errors import ConflictError
+ 11
+ 12 from .base import Repository
+ 13
+ 14
+ 15 class BatchRepository(Repository[models.Batch]):
+ 16     def __init__(self, db: Session):
+ 17         super().__init__(db, models.Batch, "Партія")
+ 18
+ 19     def list_for_refrigerator(
+ 20         self,
+ 21         refrigerator_id: int,
+ 22         status: str | None,
+ 23         expires_before: date | None,
+ 24         limit: int,
+ 25         offset: int,
+ 26     ) -> list[models.Batch]:
+ 27         conditions = [models.Batch.refrigerator_id == refrigerator_id]
+ 28         if status is not None:
+ 29             conditions.append(models.Batch.status == status)
+ 30         if expires_before is not None:
+ 31             conditions.append(models.Batch.expires_on <= expires_before)
+ 32         query = (
+ 33             select(models.Batch)
+ 34             .where(*conditions)
+ 35             .order_by(models.Batch.expires_on, models.Batch.id)
+ 36         )
+ 37         return list(self.db.scalars(query.limit(limit).offset(offset)))
+ 38
+ 39     def consume(
+ 40         self, batch: models.Batch, user_id: int, quantity: Decimal, kind: str
+ 41     ) -> models.Consumption:
+ 42         """Списує кількість і додає запис до обліку в одній транзакції.
+ 43
+ 44         Умова на залишок міститься в самому UPDATE, тому два одночасні
+ 45         запити не можуть списати більше, ніж є в партії.
+ 46         """
+ 47         result = self.db.execute(
+ 48             update(models.Batch)
+ 49             .where(
+ 50                 models.Batch.id == batch.id,
+ 51                 models.Batch.status == "active",
+ 52                 models.Batch.quantity_left >= quantity,
+ 53             )
+ 54             .values(quantity_left=models.Batch.quantity_left - quantity)
+ 55             .execution_options(synchronize_session=False)
+ 56         )
+ 57         if result.rowcount == 0:
+ 58             self.db.rollback()
+ 59             raise ConflictError("Партія неактивна або залишок менший за вказаний")
+ 60
+ 61         self.db.refresh(batch)
+ 62         if batch.quantity_left == 0:
+ 63             batch.status = kind
+ 64         consumption = models.Consumption(
+ 65             batch_id=batch.id, user_id=user_id, quantity=quantity, kind=kind
+ 66         )
+ 67         self.db.add(consumption)
+ 68         self._commit()
+ 69         self.db.refresh(consumption)
+ 70         return consumption
+
+Файл app/repositories/telemetry.py:
+
+  1 """Збереження та читання даних пристрою."""
+  2
+  3 from datetime import datetime
+  4
+  5 from sqlalchemy import Select, select
+  6 from sqlalchemy.exc import IntegrityError
+  7 from sqlalchemy.orm import Session, selectinload
+  8
+  9 from app import models
+ 10
+ 11
+ 12 class TelemetryRepository:
+ 13     """Збереження та читання даних, отриманих від пристрою."""
+ 14
+ 15     def __init__(self, db: Session):
+ 16         self.db = db
+ 17
+ 18     def add_once(self, entity: models.Reading | models.StorageEvent) -> bool:
+ 19         """Додає запис, якщо повідомлення ще не надходило від пристрою.
+ 20
+ 21         Повертає False для повторного повідомлення. Точка збереження
+ 22         дозволяє відхилити один запис, не скасовуючи решту пакета.
+ 23         """
+ 24         model = type(entity)
+ 25         known = self.db.scalar(
+ 26             select(model.id).where(
+ 27                 model.device_id == entity.device_id,
+ 28                 model.message_id == entity.message_id,
+ 29             )
+ 30         )
+ 31         if known is not None:
+ 32             return False
+ 33         try:
+ 34             with self.db.begin_nested():
+ 35                 self.db.add(entity)
+ 36         except IntegrityError:
+ 37             return False
+ 38         return True
+ 39
+ 40     def finish(self, device: models.Device, seen_at: datetime) -> None:
+ 41         device.last_seen_at = seen_at
+ 42         self.db.commit()
+ 43
+ 44     def list_readings(
+ 45         self, refrigerator_id: int, since: datetime | None, limit: int, offset: int
+ 46     ) -> list[models.Reading]:
+ 47         query = self._select(models.Reading, refrigerator_id)
+ 48         if since is not None:
+ 49             query = query.where(models.Reading.recorded_at >= since)
+ 50         query = query.options(selectinload(models.Reading.weights)).order_by(
+ 51             models.Reading.recorded_at.desc(), models.Reading.id.desc()
+ 52         )
+ 53         return list(self.db.scalars(query.limit(limit).offset(offset)))
+ 54
+ 55     def list_events(
+ 56         self, refrigerator_id: int, limit: int, offset: int
+ 57     ) -> list[models.StorageEvent]:
+ 58         query = self._select(models.StorageEvent, refrigerator_id).order_by(
+ 59             models.StorageEvent.started_at.desc(), models.StorageEvent.id.desc()
+ 60         )
+ 61         return list(self.db.scalars(query.limit(limit).offset(offset)))
+ 62
+ 63     @staticmethod
+ 64     def _select(model, refrigerator_id: int) -> Select:
+ 65         return (
+ 66             select(model)
+ 67             .join(models.Device, models.Device.id == model.device_id)
+ 68             .where(models.Device.refrigerator_id == refrigerator_id)
+ 69         )
+
+
+ДОДАТОК Д. КОД ВЗАЄМОДІЇ СЕРВЕРНОЇ ЧАСТИНИ З КЛІЄНТАМИ
+
+Файл app/api/v1/device.py:
+
+  1 """Приймання даних від пристрою ESP32."""
+  2
+  3 from fastapi import APIRouter, Response
+  4 from sqlalchemy import select
+  5
+  6 from app import models, schemas
+  7 from app.api.deps import CurrentDevice, Db
+  8 from app.db.base import utc_now
+  9 from app.repositories import TelemetryRepository
+ 10
+ 11 router = APIRouter(prefix="/device", tags=["Пристрій"])
+ 12
+ 13
+ 14 def find_problem(reading: schemas.ReadingIn, shelf_ids: set[int]) -> str | None:
+ 15     """Повертає причину відхилення вимірювання або None."""
+ 16     if not -30 <= reading.temperature <= 50:
+ 17         return "Температура поза межами від -30 до +50 °C"
+ 18     if not 0 <= reading.humidity <= 100:
+ 19         return "Вологість поза межами від 0 до 100 %"
+ 20     if any(weight.weight_g < 0 for weight in reading.weights):
+ 21         return "Вага не може бути від'ємною"
+ 22     used = [weight.shelf_id for weight in reading.weights]
+ 23     if len(used) != len(set(used)):
+ 24         return "Полицю вказано кілька разів"
+ 25     if not shelf_ids.issuperset(used):
+ 26         return "Полиця не належить холодильнику пристрою"
+ 27     return None
+ 28
+ 29
+ 30 @router.post(
+ 31     "/readings",
+ 32     response_model=schemas.IngestOut,
+ 33     summary="Передати пакет вимірювань",
+ 34 )
+ 35 def add_readings(data: schemas.ReadingsIn, device: CurrentDevice, db: Db):
+ 36     """Неправильне вимірювання відхиляється окремо й не блокує буфер."""
+ 37     shelf_ids = set(
+ 38         db.scalars(
+ 39             select(models.Shelf.id).where(
+ 40                 models.Shelf.refrigerator_id == device.refrigerator_id
+ 41             )
+ 42         )
+ 43     )
+ 44     repository = TelemetryRepository(db)
+ 45     result = schemas.IngestOut(accepted=0, duplicates=0, rejected=[])
+ 46     for item in data.readings:
+ 47         problem = find_problem(item, shelf_ids)
+ 48         if problem is not None:
+ 49             result.rejected.append(
+ 50                 schemas.RejectedOut(message_id=item.message_id, reason=problem)
+ 51             )
+ 52             continue
+ 53         reading = models.Reading(
+ 54             device_id=device.id,
+ 55             **item.model_dump(exclude={"weights"}),
+ 56             weights=[models.WeightReading(**w.model_dump()) for w in item.weights],
+ 57         )
+ 58         if repository.add_once(reading):
+ 59             result.accepted += 1
+ 60         else:
+ 61             result.duplicates += 1
+ 62     repository.finish(device, utc_now())
+ 63     return result
+ 64
+ 65
+ 66 @router.post(
+ 67     "/events",
+ 68     status_code=204,
+ 69     summary="Передати подію порушення умов зберігання",
+ 70 )
+ 71 def add_event(data: schemas.EventIn, device: CurrentDevice, db: Db):
+ 72     """Повторне передавання тієї самої події не створює дублікат."""
+ 73     repository = TelemetryRepository(db)
+ 74     repository.add_once(models.StorageEvent(device_id=device.id, **data.model_dump()))
+ 75     repository.finish(device, utc_now())
+ 76     return Response(status_code=204)
+
+Файл app/api/deps.py:
+
+  1 """Спільні залежності маршрутів: сеанс БД, автентифікація, права доступу."""
+  2
+  3 from typing import Annotated
+  4
+  5 from fastapi import Depends, Query, Security
+  6 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+  7 from sqlalchemy.orm import Session
+  8
+  9 from app import models
+ 10 from app.core.errors import ForbiddenError, NotFoundError, UnauthorizedError
+ 11 from app.core.security import hash_secret
+ 12 from app.db.base import utc_now
+ 13 from app.db.session import get_db
+ 14 from app.repositories import Repository
+ 15
+ 16 Db = Annotated[Session, Depends(get_db)]
+ 17 Limit = Annotated[int, Query(ge=1, le=500, description="Кількість записів")]
+ 18 Offset = Annotated[int, Query(ge=0, description="Кількість пропущених записів")]
+ 19
+ 20 bearer = HTTPBearer(auto_error=False, description="Токен користувача")
+ 21 device_key_header = APIKeyHeader(
+ 22     name="X-Device-Key", auto_error=False, description="Ключ пристрою"
+ 23 )
+ 24
+ 25
+ 26 def current_token(
+ 27     db: Db,
+ 28     credentials: Annotated[HTTPAuthorizationCredentials | None, Security(bearer)],
+ 29 ) -> models.AccessToken:
+ 30     if credentials is None:
+ 31         raise UnauthorizedError("Потрібен токен доступу")
+ 32     token = Repository(db, models.AccessToken, "Токен").find(
+ 33         models.AccessToken.token_hash == hash_secret(credentials.credentials),
+ 34         models.AccessToken.expires_at > utc_now(),
+ 35     )
+ 36     if token is None:
+ 37         raise UnauthorizedError("Токен недійсний або строк його дії минув")
+ 38     return token
+ 39
+ 40
+ 41 CurrentToken = Annotated[models.AccessToken, Depends(current_token)]
+ 42
+ 43
+ 44 def current_user(token: CurrentToken) -> models.User:
+ 45     return token.user
+ 46
+ 47
+ 48 CurrentUser = Annotated[models.User, Depends(current_user)]
+ 49
+ 50
+ 51 def require_admin(user: CurrentUser) -> models.User:
+ 52     if user.role != "admin":
+ 53         raise ForbiddenError("Дія доступна лише адміністратору")
+ 54     return user
+ 55
+ 56
+ 57 def current_device(
+ 58     db: Db, key: Annotated[str | None, Security(device_key_header)]
+ 59 ) -> models.Device:
+ 60     if key is None:
+ 61         raise UnauthorizedError("Потрібен ключ пристрою")
+ 62     device = Repository(db, models.Device, "Пристрій").find(
+ 63         models.Device.key_hash == hash_secret(key)
+ 64     )
+ 65     if device is None:
+ 66         raise UnauthorizedError("Ключ пристрою недійсний")
+ 67     return device
+ 68
+ 69
+ 70 CurrentDevice = Annotated[models.Device, Depends(current_device)]
+ 71
+ 72
+ 73 def owned_refrigerator(
+ 74     refrigerator_id: int, db: Db, user: CurrentUser
+ 75 ) -> models.Refrigerator:
+ 76     """Чужий холодильник не відрізняється від неіснуючого (404)."""
+ 77     entity = db.get(models.Refrigerator, refrigerator_id)
+ 78     if entity is None or entity.owner_id != user.id:
+ 79         raise NotFoundError("Холодильник: запис не знайдено")
+ 80     return entity
+ 81
+ 82
+ 83 OwnedRefrigerator = Annotated[models.Refrigerator, Depends(owned_refrigerator)]
+ 84
+ 85
+ 86 def owned_batch(batch_id: int, db: Db, user: CurrentUser) -> models.Batch:
+ 87     batch = Repository(db, models.Batch, "Партія").get(batch_id)
+ 88     refrigerator = db.get(models.Refrigerator, batch.refrigerator_id)
+ 89     if refrigerator.owner_id != user.id:
+ 90         raise NotFoundError("Партія: запис не знайдено")
+ 91     return batch
+ 92
+ 93
+ 94 OwnedBatch = Annotated[models.Batch, Depends(owned_batch)]
+ 95
+ 96
+ 97 def shelf_of(db: Session, refrigerator_id: int, shelf_id: int) -> models.Shelf:
+ 98     shelf = db.get(models.Shelf, shelf_id)
+ 99     if shelf is None or shelf.refrigerator_id != refrigerator_id:
+100         raise NotFoundError("Полиця: запис не знайдено")
+101     return shelf
+
+
+ДОДАТОК Е. СПЕЦИФІКАЦІЯ ПРИКЛАДНОГО ПРОГРАМНОГО ІНТЕРФЕЙСУ
+
+Базова адреса: /api/v1. Формат даних: JSON у кодуванні UTF-8. Час передається у форматі ISO 8601 з часовим поясом. Структури, назви яких указано в стовпці «Тіло запиту / відповідь», описано після переліку операцій.
+
+Доступ: «–» – без автентифікації; «К» – токен користувача; «А» – токен адміністратора; «П» – ключ пристрою. Коди помилок: 401 – немає чинного токена або ключа; 403 – недостатньо прав; 404 – запис не знайдено; 409 – конфлікт із наявними даними; 422 – неправильні вхідні дані.
+
+Таблиця Е.1 – Операції групи «Користувачі»
+| Метод | Адреса | Призначення | Доступ | Тіло запиту / відповідь | Код | Помилки |
+| POST | /auth/register | Зареєструвати користувача | – | RegisterIn / UserOut | 201 | 409, 422 |
+| POST | /auth/login | Отримати токен доступу | – | LoginIn / TokenOut | 200 | 401, 422 |
+| POST | /auth/logout | Скасувати поточний токен | К | – / – | 204 | 401 |
+| GET | /users/me | Переглянути свій профіль | К | – / UserOut | 200 | 401 |
+| DELETE | /users/me | Видалити обліковий запис і всі дані | К | – / – | 204 | 401 |
+| PATCH | /users/me | Змінити мову інтерфейсу | К | UserUpdate / UserOut | 200 | 401, 422 |
+
+Таблиця Е.2 – Операції групи «Довідник»
+| Метод | Адреса | Призначення | Доступ | Тіло запиту / відповідь | Код | Помилки |
+| GET | /categories | Отримати категорії з правилами зберігання. Параметри: limit, offset | К | – / список CategoryOut | 200 | 401, 422 |
+| POST | /categories | Створити категорію | А | CategoryIn / CategoryOut | 201 | 401, 403, 409, 422 |
+| PUT | /categories/{category_id} | Змінити категорію | А | CategoryIn / CategoryOut | 200 | 401, 403, 404, 409, 422 |
+| DELETE | /categories/{category_id} | Видалити категорію без продуктів | А | – / – | 204 | 401, 403, 404, 409, 422 |
+| PUT | /categories/{category_id}/rules/{package_state} | Створити або змінити правило зберігання | А | StorageRuleIn / StorageRuleOut | 200 | 401, 403, 404, 422 |
+| GET | /products | Знайти продукти за назвою або штрихкодом. Параметри: name, barcode, limit, offset | К | – / список ProductOut | 200 | 401, 422 |
+| POST | /products | Додати продукт до довідника | К | ProductIn / ProductOut | 201 | 401, 404, 409, 422 |
+| GET | /products/{product_id} | Отримати продукт | К | – / ProductOut | 200 | 401, 404, 422 |
+| PUT | /products/{product_id} | Змінити продукт | А | ProductIn / ProductOut | 200 | 401, 403, 404, 409, 422 |
+| DELETE | /products/{product_id} | Видалити продукт, який не використовується | А | – / – | 204 | 401, 403, 404, 409, 422 |
+
+Таблиця Е.3 – Операції групи «Холодильники»
+| Метод | Адреса | Призначення | Доступ | Тіло запиту / відповідь | Код | Помилки |
+| GET | /refrigerators | Отримати свої холодильники. Параметри: limit, offset | К | – / список RefrigeratorOut | 200 | 401, 422 |
+| POST | /refrigerators | Додати холодильник | К | RefrigeratorIn / RefrigeratorOut | 201 | 401, 422 |
+| GET | /refrigerators/{refrigerator_id} | Отримати холодильник | К | – / RefrigeratorOut | 200 | 401, 404, 422 |
+| PUT | /refrigerators/{refrigerator_id} | Перейменувати холодильник | К | RefrigeratorIn / RefrigeratorOut | 200 | 401, 404, 422 |
+| DELETE | /refrigerators/{refrigerator_id} | Видалити холодильник і пов’язані дані | К | – / – | 204 | 401, 404, 422 |
+| GET | /refrigerators/{refrigerator_id}/shelves | Отримати полиці | К | – / список ShelfOut | 200 | 401, 404, 422 |
+| POST | /refrigerators/{refrigerator_id}/shelves | Додати полицю | К | ShelfIn / ShelfOut | 201 | 401, 404, 409, 422 |
+| PUT | /refrigerators/{refrigerator_id}/shelves/{shelf_id} | Змінити полицю | К | ShelfIn / ShelfOut | 200 | 401, 404, 409, 422 |
+| DELETE | /refrigerators/{refrigerator_id}/shelves/{shelf_id} | Видалити полицю | К | – / – | 204 | 401, 404, 422 |
+| POST | /refrigerators/{refrigerator_id}/device | Зареєструвати пристрій і видати ключ | К | DeviceIn / DeviceCreated | 201 | 401, 404, 409, 422 |
+| GET | /refrigerators/{refrigerator_id}/device | Отримати стан пристрою | К | – / DeviceOut | 200 | 401, 404, 422 |
+| DELETE | /refrigerators/{refrigerator_id}/device | Від’єднати пристрій і видалити його дані | К | – / – | 204 | 401, 404, 422 |
+| GET | /refrigerators/{refrigerator_id}/readings | Отримати вимірювання, починаючи з найновіших. Параметри: since, limit, offset | К | – / список ReadingOut | 200 | 401, 404, 422 |
+| GET | /refrigerators/{refrigerator_id}/events | Отримати журнал подій. Параметри: limit, offset | К | – / список EventOut | 200 | 401, 404, 422 |
+
+Таблиця Е.4 – Операції групи «Партії»
+| Метод | Адреса | Призначення | Доступ | Тіло запиту / відповідь | Код | Помилки |
+| GET | /refrigerators/{refrigerator_id}/batches | Отримати партії за датою придатності. Параметри: status, expires_before, limit, offset | К | – / список BatchOut | 200 | 401, 404, 422 |
+| POST | /refrigerators/{refrigerator_id}/batches | Додати партію | К | BatchIn / BatchOut | 201 | 401, 404, 422 |
+| GET | /batches/{batch_id} | Отримати партію | К | – / BatchOut | 200 | 401, 404, 422 |
+| PATCH | /batches/{batch_id} | Змінити полицю, дату придатності або час відкриття | К | BatchUpdate / BatchOut | 200 | 401, 404, 422 |
+| DELETE | /batches/{batch_id} | Видалити партію | К | – / – | 204 | 401, 404, 422 |
+| POST | /batches/{batch_id}/consumptions | Зафіксувати використання або списання | К | ConsumptionIn / ConsumptionOut | 201 | 401, 404, 409, 422 |
+| GET | /batches/{batch_id}/consumptions | Отримати історію використання партії. Параметри: limit, offset | К | – / список ConsumptionOut | 200 | 401, 404, 422 |
+
+Таблиця Е.5 – Операції групи «Пристрій»
+| Метод | Адреса | Призначення | Доступ | Тіло запиту / відповідь | Код | Помилки |
+| POST | /device/readings | Передати пакет вимірювань | П | ReadingsIn / IngestOut | 200 | 401, 422 |
+| POST | /device/events | Передати подію порушення умов зберігання | П | EventIn / – | 204 | 401, 422 |
+
+Параметри запитів: limit – кількість записів (від 1 до 500, типово 100); offset – кількість пропущених записів; name – частина назви продукту; barcode – штрихкод; status – стан партії; expires_before – найпізніша дата придатності; since – початок періоду вимірювань.
+
+Таблиця Е.6 – Структури запитів і відповідей
+| Структура | Поле | Тип і обмеження | Обов’язкове |
+| BatchIn | product_id | ціле | так |
+|  | shelf_id | ціле або null | ні |
+|  | quantity | число (> 0) або рядок | так |
+|  | expires_on | дата | так |
+|  | opened_at | дата й час або null | ні |
+| BatchOut | id | ціле | – |
+|  | refrigerator_id | ціле | – |
+|  | product_id | ціле | – |
+|  | shelf_id | ціле або null | – |
+|  | quantity_initial | число | – |
+|  | quantity_left | число | – |
+|  | expires_on | дата | – |
+|  | opened_at | дата й час або null | – |
+|  | status | одне з: active, used, discarded, expired | – |
+|  | added_at | дата й час | – |
+| BatchUpdate | shelf_id | ціле або null | ні |
+|  | expires_on | дата | ні |
+|  | opened_at | дата й час або null | ні |
+| CategoryIn | name_uk | рядок (довжина від 1, довжина до 100) | так |
+|  | name_en | рядок (довжина від 1, довжина до 100) | так |
+| CategoryOut | id | ціле | – |
+|  | name_uk | рядок | – |
+|  | name_en | рядок | – |
+|  | rules | список StorageRuleOut | – |
+| ConsumptionIn | quantity | число (> 0) або рядок | так |
+|  | kind | одне з: used, discarded | ні |
+| ConsumptionOut | id | ціле | – |
+|  | batch_id | ціле | – |
+|  | quantity | число | – |
+|  | kind | рядок | – |
+|  | created_at | дата й час | – |
+| DeviceCreated | id | ціле | – |
+|  | serial_number | рядок | – |
+|  | last_seen_at | дата й час або null | – |
+|  | device_key | рядок | – |
+| DeviceIn | serial_number | рядок (довжина від 3, довжина до 50) | так |
+| DeviceOut | id | ціле | – |
+|  | serial_number | рядок | – |
+|  | last_seen_at | дата й час або null | – |
+| ErrorOut | code | рядок | – |
+|  | detail | рядок | – |
+| EventIn | message_id | рядок (довжина від 1, довжина до 36) | так |
+|  | rule_code | одне з: R-01, R-02, R-03, R-04 | так |
+|  | started_at | дата й час | так |
+|  | ended_at | дата й час або null | ні |
+| EventOut | id | ціле | – |
+|  | rule_code | одне з: R-01, R-02, R-03, R-04 | – |
+|  | started_at | дата й час | – |
+|  | ended_at | дата й час або null | – |
+|  | received_at | дата й час | – |
+| IngestOut | accepted | ціле | – |
+|  | duplicates | ціле | – |
+|  | rejected | список RejectedOut | – |
+| LoginIn | email | електронна адреса | так |
+|  | password | рядок (довжина до 128) | так |
+| ProductIn | category_id | ціле | так |
+|  | name | рядок (довжина від 1, довжина до 200) | так |
+|  | barcode | рядок (8, 12, 13 або 14 цифр) або null | ні |
+|  | unit | одне з: g, ml, pcs | так |
+| ProductOut | id | ціле | – |
+|  | category_id | ціле | – |
+|  | name | рядок | – |
+|  | barcode | рядок або null | – |
+|  | unit | одне з: g, ml, pcs | – |
+| ReadingIn | message_id | рядок (довжина від 1, довжина до 36) | так |
+|  | temperature | число або рядок | так |
+|  | humidity | число або рядок | так |
+|  | door_open | логічне | так |
+|  | sensor_ok | логічне | ні |
+|  | recorded_at | дата й час | так |
+|  | weights | список WeightIn | ні |
+| ReadingOut | id | ціле | – |
+|  | temperature | число | – |
+|  | humidity | число | – |
+|  | door_open | логічне | – |
+|  | sensor_ok | логічне | – |
+|  | recorded_at | дата й час | – |
+|  | received_at | дата й час | – |
+|  | weights | список WeightOut | – |
+| ReadingsIn | readings | список ReadingIn | так |
+| RefrigeratorIn | name | рядок (довжина від 1, довжина до 100) | так |
+| RefrigeratorOut | id | ціле | – |
+|  | name | рядок | – |
+|  | created_at | дата й час | – |
+| RegisterIn | email | електронна адреса | так |
+|  | password | рядок (довжина від 8, довжина до 128) | так |
+|  | locale | одне з: uk, en | ні |
+| RejectedOut | message_id | рядок | – |
+|  | reason | рядок | – |
+| ShelfIn | position | ціле (> 0, ≤ 20) | так |
+|  | name | рядок (довжина від 1, довжина до 100) | так |
+| ShelfOut | id | ціле | – |
+|  | position | ціле | – |
+|  | name | рядок | – |
+| StorageRuleIn | min_temperature | число (≥ мінус 30, ≤ 50) або рядок | так |
+|  | max_temperature | число (≥ мінус 30, ≤ 50) або рядок | так |
+|  | shelf_life_days | ціле (> 0, ≤ 3650) | так |
+| StorageRuleOut | package_state | одне з: sealed, opened | – |
+|  | min_temperature | число | – |
+|  | max_temperature | число | – |
+|  | shelf_life_days | ціле | – |
+| TokenOut | access_token | рядок | – |
+|  | token_type | стале: bearer | – |
+|  | expires_at | дата й час | – |
+| UserOut | id | ціле | – |
+|  | email | рядок | – |
+|  | role | рядок | – |
+|  | locale | рядок | – |
+|  | created_at | дата й час | – |
+| UserUpdate | locale | одне з: uk, en | так |
+| WeightIn | shelf_id | ціле | так |
+|  | weight_g | число або рядок | так |
+| WeightOut | shelf_id | ціле | – |
+|  | weight_g | число | – |
+
+Структури із закінченням Out і структура DeviceCreated описують відповіді сервера, решта – запити.
+
+
+ДОДАТОК Ж. ПРИКЛАДИ ВИКОРИСТАННЯ ПРИКЛАДНОГО ПРОГРАМНОГО ІНТЕРФЕЙСУ
+
+Наведено журнал роботи програми demo_client.py із запущеним сервером. Знак «>» позначає запит, знак «<» – код відповіді. Значення токена та ключа приховано.
+
+Реєстрація та вхід користувача:
+
+  1 > POST /auth/register
+  2 {
+  3   "email": "demo-69af7d@example.com",
+  4   "password": "demo-password"
+  5 }
+  6 < 201
+  7 {
+  8   "id": 2,
+  9   "email": "demo-69af7d@example.com",
+ 10   "role": "user",
+ 11   "locale": "uk",
+ 12   "created_at": "2026-12-24T17:43:17.107883Z"
+ 13 }
+ 14
+ 15 > GET /users/me
+ 16 < 401
+ 17 {
+ 18   "code": "unauthorized",
+ 19   "detail": "Потрібен токен доступу"
+ 20 }
+ 21
+ 22 > POST /auth/login
+ 23 {
+ 24   "email": "demo-69af7d@example.com",
+ 25   "password": "demo-password"
+ 26 }
+ 27 < 200
+ 28 {
+ 29   "access_token": "...",
+ 30   "token_type": "bearer",
+ 31   "expires_at": "2026-12-31T17:43:17.207229Z"
+ 32 }
+
+Партія продукту та часткове використання:
+
+  1 > POST /refrigerators/1/batches
+  2 {
+  3   "product_id": 1,
+  4   "shelf_id": 1,
+  5   "quantity": 1000,
+  6   "expires_on": "2026-12-29"
+  7 }
+  8 < 201
+  9 {
+ 10   "id": 1,
+ 11   "refrigerator_id": 1,
+ 12   "product_id": 1,
+ 13   "shelf_id": 1,
+ 14   "quantity_initial": 1000.0,
+ 15   "quantity_left": 1000.0,
+ 16   "expires_on": "2026-12-29",
+ 17   "opened_at": null,
+ 18   "status": "active",
+ 19   "added_at": "2026-12-24T17:43:17.306859Z"
+ 20 }
+ 21
+ 22 > POST /batches/1/consumptions
+ 23 {
+ 24   "quantity": 250
+ 25 }
+ 26 < 201
+ 27 {
+ 28   "id": 1,
+ 29   "batch_id": 1,
+ 30   "quantity": 250.0,
+ 31   "kind": "used",
+ 32   "created_at": "2026-12-24T17:43:17.320389Z"
+ 33 }
+ 34
+ 35 > POST /batches/1/consumptions
+ 36 {
+ 37   "quantity": 900
+ 38 }
+ 39 < 409
+ 40 {
+ 41   "code": "conflict",
+ 42   "detail": "Партія неактивна або залишок менший за вказаний"
+ 43 }
+ 44
+ 45 > GET /batches/1
+ 46 < 200
+ 47 {
+ 48   "id": 1,
+ 49   "refrigerator_id": 1,
+ 50   "product_id": 1,
+ 51   "shelf_id": 1,
+ 52   "quantity_initial": 1000.0,
+ 53   "quantity_left": 750.0,
+ 54   "expires_on": "2026-12-29",
+ 55   "opened_at": null,
+ 56   "status": "active",
+ 57   "added_at": "2026-12-24T17:43:17.306859Z"
+ 58 }
+
+Пристрій передає пакет вимірювань:
+
+  1 > POST /device/readings
+  2 {
+  3   "readings": [
+  4     {
+  5       "message_id": "m-1",
+  6       "temperature": 4.6,
+  7       "humidity": 62.5,
+  8       "door_open": false,
+  9       "recorded_at": "2026-12-24T17:43:17+00:00",
+ 10       "weights": [
+ 11         {
+ 12           "shelf_id": 1,
+ 13           "weight_g": 772.0
+ 14         }
+ 15       ]
+ 16     },
+ 17     {
+ 18       "message_id": "m-2",
+ 19       "temperature": 85,
+ 20       "humidity": 62.5,
+ 21       "door_open": false,
+ 22       "recorded_at": "2026-12-24T17:43:17+00:00",
+ 23       "weights": []
+ 24     }
+ 25   ]
+ 26 }
+ 27 < 200
+ 28 {
+ 29   "accepted": 1,
+ 30   "duplicates": 0,
+ 31   "rejected": [
+ 32     {
+ 33       "message_id": "m-2",
+ 34       "reason": "Температура поза межами від -30 до +50 °C"
+ 35     }
+ 36   ]
+ 37 }
+
+Повторне передавання після втрати зв’язку:
+
+  1 > POST /device/readings
+  2 {
+  3   "readings": [
+  4     {
+  5       "message_id": "m-1",
+  6       "temperature": 4.6,
+  7       "humidity": 62.5,
+  8       "door_open": false,
+  9       "recorded_at": "2026-12-24T17:43:17+00:00",
+ 10       "weights": [
+ 11         {
+ 12           "shelf_id": 1,
+ 13           "weight_g": 772.0
+ 14         }
+ 15       ]
+ 16     },
+ 17     {
+ 18       "message_id": "m-2",
+ 19       "temperature": 85,
+ 20       "humidity": 62.5,
+ 21       "door_open": false,
+ 22       "recorded_at": "2026-12-24T17:43:17+00:00",
+ 23       "weights": []
+ 24     }
+ 25   ]
+ 26 }
+ 27 < 200
+ 28 {
+ 29   "accepted": 0,
+ 30   "duplicates": 1,
+ 31   "rejected": [
+ 32     {
+ 33       "message_id": "m-2",
+ 34       "reason": "Температура поза межами від -30 до +50 °C"
+ 35     }
+ 36   ]
+ 37 }
+
+Пристрій передає подію: двері відчинені понад 2 хвилини:
+
+  1 > POST /device/events
+  2 {
+  3   "message_id": "e-1",
+  4   "rule_code": "R-02",
+  5   "started_at": "2026-12-24T17:40:17+00:00"
+  6 }
+  7 < 204
+
+Користувач переглядає дані, отримані від пристрою:
+
+  1 > GET /refrigerators/1/readings
+  2 < 200
+  3 [
+  4   {
+  5     "id": 1,
+  6     "temperature": 4.6,
+  7     "humidity": 62.5,
+  8     "door_open": false,
+  9     "sensor_ok": true,
+ 10     "recorded_at": "2026-12-24T17:43:17Z",
+ 11     "received_at": "2026-12-24T17:43:17.372823Z",
+ 12     "weights": [
+ 13       {
+ 14         "shelf_id": 1,
+ 15         "weight_g": 772.0
+ 16       }
+ 17     ]
+ 18   }
+ 19 ]
+ 20
+ 21 > GET /refrigerators/1/readings?since=2026-12-24T18%3A43%3A17%2B00%3A00
+ 22 < 200
+ 23 []
+ 24
+ 25 > GET /refrigerators/1/events
+ 26 < 200
+ 27 [
+ 28   {
+ 29     "id": 1,
+ 30     "rule_code": "R-02",
+ 31     "started_at": "2026-12-24T17:40:17Z",
+ 32     "ended_at": null,
+ 33     "received_at": "2026-12-24T17:43:17.417964Z"
+ 34   }
+ 35 ]
