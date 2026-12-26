@@ -1,0 +1,541 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи № 5
+з дисципліни «Аналіз та рефакторинг коду»
+на тему «Розгортання програмної системи та демонстрація її роботи»
+
+Тема проєкту: «Програмна система для моніторингу свіжості продуктів у холодильнику»
+
+Виконав: ст. гр. ПЗПІ-24-5 Шевчун М. В.
+Перевірив: ас. каф. ПІ Дашенков Д. С.
+
+Харків 2026
+
+
+МЕТА РОБОТИ
+
+Розгорнути програмну систему для моніторингу свіжості продуктів у холодильнику, налаштувати її роботу та продемонструвати взаємодію сервера й IoT клієнта.
+
+
+1 РОЗГОРТАННЯ ПРОГРАМНОЇ СИСТЕМИ
+
+
+1.1 Склад системи
+
+Система об’єднує сервер лабораторних робіт № 2 і № 3 та пристрій лабораторної роботи № 4. Її частини наведено в таблиці 1.1, а їх розміщення - на діаграмі розгортання (рисунок А.1).
+
+Таблиця 1.1 - Частини системи
+| Частина | Призначення | Доступ |
+| Caddy 2.11 | Захищене з’єднання HTTPS, видача сертифікатів | Порт 8443 |
+| Uvicorn і FastAPI | REST API, бізнес-логіка, адміністрування | Лише з цього комп’ютера, порт 8001 |
+| PostgreSQL 17 | Зберігання даних | Лише з цього комп’ютера, порт 55432 |
+| Пристрій ESP32 | Вимірювання, виявлення порушень, тривога | Передає дані через HTTPS |
+
+Ззовні доступний лише Caddy. Сервер і база даних приймають з’єднання тільки з того самого комп’ютера, тому обійти HTTPS через мережу неможливо.
+
+
+1.2 Скрипт розгортання
+
+Систему розгорнуто на комп’ютері з Windows скриптом deploy/system.ps1. Права адміністратора для цього не потрібні. Команда install виконує такі кроки:
+
+- завантажує PostgreSQL і Caddy та звіряє їхні контрольні суми SHA-256;
+- створює середовище Python і встановлює бібліотеки;
+- створює базу даних та окремого користувача СКБД із випадковим паролем;
+- додає адміністратора системи, довідники та каталог рецептів;
+- запускає всі частини та передає сертифікат для програми пристрою.
+
+Команди start, status і stop запускають систему, перевіряють її стан та зупиняють. Після запуску кожної частини скрипт чекає на її відповідь, тому помилка запуску помітна одразу. Повторне встановлення не змінює наявних даних.
+
+Паролі, база, сертифікати та копії зберігаються поза репозиторієм. Сервер працює від імені користувача СКБД, який не має прав адміністратора PostgreSQL.
+
+
+2 НАЛАШТУВАННЯ РОЗГОРНУТОЇ СИСТЕМИ
+
+
+2.1 Перехід на PostgreSQL
+
+У попередніх роботах прототип використовував SQLite. Моделі даних не довелося змінювати, оскільки сервер працює з базою через SQLAlchemy. Базу створено з українськими правилами сортування ICU, тому база впорядковує українські назви за абеткою.
+
+Резервне копіювання залежить від СКБД, тому його виокремлено в клас BackupStorage з реалізаціями для SQLite і PostgreSQL. Спільні дії, а саме перевірка назв, скасування сеансів і видалення старих копій, лишилися в BackupService.
+
+
+2.2 Резервні копії
+
+Копію створює програма pg_dump без зупинки сервера. Щохвилини сервер перевіряє вік останньої щоденної копії та за потреби створює нову. Зберігаються сім останніх щоденних копій, а копії, створені адміністратором, автоматично не видаляються.
+
+Перед відновленням копія повністю читається, а стовпці її таблиць порівнюються з моделями. Поточний стан зберігається в окремій копії. Відновлення виконується однією транзакцією, тому за помилки база не змінюється.
+
+
+2.3 Захищене з’єднання
+
+Caddy створює власний центр сертифікації, видає сертифікат сервера й автоматично поновлює його. Сертифікат центру вбудовується в програму пристрою. Пристрій з’єднується лише із сервером, сертифікат якого видав цей центр, а адреси без HTTPS відхиляє.
+
+Сертифікат видано локально, оскільки система не має публічного доменного імені. Для роботи в інтернеті достатньо вказати домен у Caddyfile: Caddy отримає загальновизнаний сертифікат. Тоді потрібно також оновити сертифікат у програмі пристрою.
+
+
+2.4 Програма пристрою
+
+Крім HTTPS, змінено введення команд. Раніше символи не відображалися, і команду було легко ввести з помилкою. Тепер символи видно, їх можна стерти, а ключ і пароль замінюються зірочками.
+
+
+3 ПЕРЕВІРКА РОБОТИ СИСТЕМИ
+
+
+3.1 Автоматизовані тести
+
+Сервер перевіряють 119 тестів. Їх виконано двічі: із SQLite і з PostgreSQL. Серед них є перевірка одночасного списання продукту та відмови відновлювати пошкоджену копію. Обчислення й правила пристрою перевіряють ще 30 тестів. Усі тести завершилися успішно.
+
+
+3.2 Перевірка розгорнутої системи
+
+Функції з розділу 2.2 документа Vision & Scope перевірено на розгорнутій системі через HTTPS (таблиця 3.1). Послідовність взаємодії показано на рисунку Б.1, результати - у додатку Г.
+
+Таблиця 3.1 - Перевірка функцій системи
+| Функція | Дія | Результат |
+| Розгортання | Встановлення з нуля, зупинка, запуск | Усі частини працюють, дані збережено |
+| Захист | Запит без довіри до сертифіката; запит без HTTPS | Обидва відхилено |
+| Взаємодія з пристроєм | Підвищення температури до 11,4 °C | Тривога через хвилину, на сервері одна подія R-01 |
+| Налаштування пристрою | Правильні й неправильні значення, калібрування | Неправильні відхилено, решту застосовано |
+| Збій сервера | Зупинка й запуск системи під час роботи пристрою | П'ять записів передано без втрат |
+| Облік продуктів | Використання молока, списання простроченого йогурту | Залишок змінено, прострочене використати не можна |
+| Рецепти, статистика | Запит за наявними продуктами | Запропоновано омлет; пораховано частку списаного |
+| Керування логікою | Вагу строку придатності змінено з 50 на 90 | Порада для молока: «сьогодні» замість «протягом 2 днів» |
+| Керування доступом | Блокування користувача | Вхід заборонено, код 403 |
+| Резервні копії | Видалення користувача, відновлення бази | Користувач і його дані відновлені |
+
+Пристрій працював у симуляторі Wokwi. Правила R-02 і R-03 перевірено на пристрої в лабораторній роботі № 4; їхній код не змінювався.
+
+Перевірка в симуляторі виявила помилку, якої не показали тести: встановлення захищеного з’єднання триває близько 16 секунд, і сторожовий таймер перезавантажував плату. Тепер з’єднання встановлюється один раз і використовується для всіх запитів, а таймер не стежить за ядром, на якому виконується шифрування. Вимірювання працюють на іншому ядрі, тому не затримуються.
+
+
+3.3 Обмеження
+
+Мобільний застосунок (функції MF-7 - MF-11) у межах лабораторних робіт не розроблявся. Його дії виконано через REST API, який він використовуватиме. Калібрування через Bluetooth замінено командами послідовного порту, бо симулятор Wokwi не підтримує Bluetooth.
+
+Систему розгорнуто на одному комп’ютері, а пристрій працює в симуляторі. Після перезавантаження комп’ютера її потрібно запустити командою start. Для цілодобової роботи частини системи слід зареєструвати як служби на окремому сервері.
+
+
+4 ВІДЕОЗАПИС ДЕМОНСТРАЦІЇ
+
+Відеозапис демонстрації роботи програмної системи: [ВСТАВИТИ ПОСИЛАННЯ НА YOUTUBE]
+
+Хронологічний опис етапів демонстрації наведено в описі відеозапису.
+
+
+ВИСНОВКИ
+
+У лабораторній роботі розгорнуто програмну систему для моніторингу свіжості продуктів у холодильнику. Дані зберігаються в PostgreSQL і щодня копіюються, а з’єднання користувачів і пристрою із сервером захищено HTTPS.
+
+Перевірка підтвердила роботу бізнес-логіки, функцій адміністрування, налаштування пристрою та його взаємодії із сервером. Систему можна встановити однією командою. Подальший розвиток - мобільний застосунок і робота з реальними датчиками.
+
+
+ДОДАТОК А. ДІАГРАМА РОЗГОРТАННЯ
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок А.1 - Діаграма розгортання системи
+
+
+ДОДАТОК Б. ДІАГРАМА ПОСЛІДОВНОСТІ
+
+[Графічне зображення наведено у звіті у форматі PDF]
+Рисунок Б.1 - Взаємодія частин системи
+
+
+ДОДАТОК В. КОД РОЗГОРТАННЯ ТА НАЛАШТУВАННЯ
+
+Файл deploy/system.ps1, рядки 72-86:
+
+ 72 function Install-Component($Component) {
+ 73     if (Test-Path $Component.Check) { return }
+ 74     Write-Host "Завантаження: $($Component.Name)"
+ 75     $downloads = New-Item -ItemType Directory -Force (Join-Path $Root "downloads")
+ 76     $archive = Join-Path $downloads (Split-Path $Component.Url -Leaf)
+ 77     if (-not (Test-Path $archive)) {
+ 78         Invoke-Program "curl.exe" @("-sSfL", "-o", $archive, $Component.Url)
+ 79     }
+ 80     if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $Component.Sha256) {
+ 81         Remove-Item $archive
+ 82         throw "$($Component.Name): контрольна сума не збігається"
+ 83     }
+ 84     $folder = New-Item -ItemType Directory -Force (Join-Path $Root $Component.Folder)
+ 85     Invoke-Program "tar.exe" (@("-xf", $archive, "-C", "$folder") + $Component.Extract)
+ 86 }
+
+Файл deploy/system.ps1, рядки 96-131:
+
+ 96 function Install-Database {
+ 97     if (Test-Path $ConfigFile) { return }
+ 98     if (Test-Path $PgData) { throw "Тека $PgData існує без config.env. Перевірте її вручну" }
+ 99     Write-Host "База даних PostgreSQL"
+100     $superPassword = New-Secret
+101     $appPassword = New-Secret
+102     $passwordFile = Join-Path $Root "initdb.tmp"
+103     [IO.File]::WriteAllText($passwordFile, $superPassword)
+104     try {
+105         Invoke-Program "$PgBin\initdb.exe" @("-D", $PgData, "-U", "postgres",
+106             "--auth=scram-sha-256", "--pwfile=$passwordFile", "--encoding=UTF8",
+107             "--locale=C", "--locale-provider=icu", "--icu-locale=uk-UA") | Out-Null
+108     }
+109     finally { Remove-Item $passwordFile }
+110     Add-Content "$PgData\postgresql.conf" "`nlisten_addresses = 'localhost'`nport = $PgPort"
+111     Start-Database
+112     $env:PGPASSWORD = $superPassword
+113     try {
+114         $connection = @("-h", "localhost", "-p", "$PgPort", "-U", "postgres", "-q",
+115             "-v", "ON_ERROR_STOP=1")
+116         Invoke-Program "$PgBin\psql.exe" ($connection +
+117             @("-c", "CREATE ROLE fridge_app LOGIN PASSWORD '$appPassword'",
+118               "-c", "CREATE DATABASE fridge OWNER fridge_app"))
+119     }
+120     finally { Remove-Item Env:PGPASSWORD }
+121     [IO.File]::WriteAllLines($ConfigFile, @(
+122         "DATABASE_URL=postgresql+psycopg://fridge_app:$appPassword@localhost:$PgPort/fridge",
+123         "POSTGRES_SUPERUSER_PASSWORD=$superPassword",
+124         "PG_BIN=$PgBin",
+125         "BACKUP_DIR=$Root\backups",
+126         "DAILY_BACKUPS_KEPT=7",
+127         "API_PORT=8001",
+128         "HTTPS_PORT=8443",
+129         "BIND_ADDRESS=127.0.0.1 ::1"
+130     ))
+131 }
+
+Файл deploy/system.ps1, рядки 220-235:
+
+220 function Start-System {
+221     Import-Config
+222     Start-Database
+223     if (-not (Get-ApiProcess)) {
+224         $arguments = "-m uvicorn app.main:app --host 127.0.0.1 --port $env:API_PORT"
+225         $process = Start-Hidden $Python $arguments "api" $Server
+226         [IO.File]::WriteAllText($PidFile, "$($process.Id);$($process.StartTime.Ticks)")
+227     }
+228     Wait-Until "Сервер" { Test-Api }
+229     if (-not (Test-Https)) {
+230         $arguments = "run --config `"$PSScriptRoot\Caddyfile`" --adapter caddyfile"
+231         Start-Hidden $Caddy $arguments "caddy" $Root | Out-Null
+232     }
+233     Wait-Until "HTTPS" { Test-Https }
+234     Write-Host "Адреса системи: https://localhost:$env:HTTPS_PORT/docs"
+235 }
+
+Файл deploy/Caddyfile, рядки 2-21:
+
+  2 {
+  3 	storage file_system "{$FRIDGE_HOME}/caddy"
+  4 	skip_install_trust
+  5 	auto_https disable_redirects
+  6 	pki {
+  7 		ca local {
+  8 			name "Fridge System CA"
+  9 		}
+ 10 	}
+ 11 }
+ 12
+ 13 https://localhost:{$HTTPS_PORT}, https://host.wokwi.internal:{$HTTPS_PORT} {
+ 14 	bind {$BIND_ADDRESS}
+ 15 	tls internal
+ 16 	header Strict-Transport-Security "max-age=31536000"
+ 17 	request_body {
+ 18 		max_size 5MB
+ 19 	}
+ 20 	reverse_proxy 127.0.0.1:{$API_PORT}
+ 21 }
+
+Файл server/app/services/backup.py, рядки 31-84:
+
+ 31 class BackupService:
+ 32     def __init__(self, db: Session, directory: Path):
+ 33         self.db = db
+ 34         self.directory = directory
+ 35         self.storage = storage_for(db.get_bind())
+ 36         self.pattern = re.compile(
+ 37             rf"({MANUAL}|{DAILY})-(\d{{8}}-\d{{6}}-\d{{6}})\.{self.storage.suffix}"
+ 38         )
+ 39
+ 40     def create(self, kind: str = MANUAL) -> BackupInfo:
+ 41         """Копіює базу засобами СКБД, не зупиняючи роботу сервера."""
+ 42         self.directory.mkdir(parents=True, exist_ok=True)
+ 43         name = f"{kind}-{utc_now():{TIME_FORMAT}}.{self.storage.suffix}"
+ 44         self.db.commit()
+ 45         self.storage.save(self.directory / name)
+ 46         return self._info(self.directory / name)
+ 47
+ 48     def list(self) -> list[BackupInfo]:
+ 49         """Повертає копії від найновішої до найстарішої."""
+ 50         if not self.directory.is_dir():
+ 51             return []
+ 52         copies = [
+ 53             self._info(path)
+ 54             for path in self.directory.iterdir()
+ 55             if self.pattern.fullmatch(path.name)
+ 56         ]
+ 57         return sorted(copies, key=lambda copy: copy.created_at, reverse=True)
+ 58
+ 59     def delete(self, name: str) -> None:
+ 60         self._path(name).unlink()
+ 61
+ 62     def restore(self, name: str) -> BackupInfo:
+ 63         """Відновлює базу; повертає копію стану, що був до відновлення.
+ 64
+ 65         Сеанси входу скасовуються: копія могла містити вже відкликані токени.
+ 66         """
+ 67         path = self._path(name)
+ 68         self.storage.check(path)
+ 69         previous = self.create()
+ 70         self.db.expunge_all()
+ 71         self.storage.load(path)
+ 72         self.db.execute(delete(models.AccessToken))
+ 73         self.db.commit()
+ 74         return previous
+ 75
+ 76     def run_daily(self, kept: int = DAILY_BACKUPS_KEPT) -> BackupInfo | None:
+ 77         """Створює копію раз на добу й видаляє найстаріші щоденні копії."""
+ 78         copies = [copy for copy in self.list() if copy.name.startswith(DAILY)]
+ 79         if copies and utc_now() - copies[0].created_at < DAILY_INTERVAL:
+ 80             return None
+ 81         created = self.create(DAILY)
+ 82         for outdated in [created, *copies][kept:]:
+ 83             self.delete(outdated.name)
+ 84         return created
+
+Файл server/app/services/backup_storage.py, рядки 88-133:
+
+ 88 class PostgresStorage(BackupStorage):
+ 89     """Використовує pg_dump і pg_restore; їхню теку задає змінна PG_BIN."""
+ 90
+ 91     suffix = "dump"
+ 92
+ 93     def save(self, path: Path) -> None:
+ 94         # Під час збою не повинен лишитися неповний файл із назвою копії.
+ 95         partial = path.with_suffix(".partial")
+ 96         try:
+ 97             self._run("pg_dump", "--format=custom", "--no-owner", f"--file={partial}")
+ 98             partial.replace(path)
+ 99         except subprocess.CalledProcessError as error:
+100             raise UnavailableError("Не вдалося створити резервну копію") from error
+101         finally:
+102             partial.unlink(missing_ok=True)
+103
+104     def columns(self, path: Path) -> dict[str, set[str]]:
+105         try:
+106             script = self._run(
+107                 "pg_restore", "--data-only", "--file=-", str(path), connect=False
+108             )
+109         except subprocess.CalledProcessError:
+110             return {}
+111         result = {}
+112         for line in script.splitlines():
+113             if match := COPY_LINE.fullmatch(line):
+114                 table, names = match.groups()
+115                 result[table] = {name.strip('"') for name in names.split(", ")}
+116         return result
+117
+118     def load(self, path: Path) -> None:
+119         """Замінює всі дані однією транзакцією: за помилки база не зміниться."""
+120         try:
+121             self._run(
+122                 "pg_restore",
+123                 "--clean",
+124                 "--if-exists",
+125                 "--no-owner",
+126                 "--single-transaction",
+127                 "--exit-on-error",
+128                 f"--dbname={self.engine.url.database}",
+129                 str(path),
+130             )
+131         except subprocess.CalledProcessError as error:
+132             raise ConflictError("Не вдалося відновити резервну копію") from error
+133         self.engine.dispose()  # старі підключення пам'ятають видалені таблиці
+
+Файл firmware/src/Uploader.cpp, рядки 162-188:
+
+162 int Uploader::post(const fridge::Network& network, const char* path,
+163                    const std::string& body, String& answer) {
+164     if (network.serverUrl != connectedUrl_) client_.stop();
+165     connectedUrl_ = network.serverUrl;
+166     const bool isNew = !client_.connected();
+167     const uint32_t started = millis();
+168     if (!http_.begin(client_, String(network.serverUrl.c_str()) + "/api/v1" + path)) {
+169         return 0;
+170     }
+171     http_.addHeader("Content-Type", "application/json");
+172     http_.addHeader("X-Device-Key", network.deviceKey.c_str());
+173     const int status = http_.POST(String(body.c_str()));
+174     if (status <= 0) {
+175         char problem[80];
+176         if (client_.lastError(problem, sizeof problem) != 0) {
+177             logLine("Захищене з'єднання: %s", problem);
+178         }
+179         http_.end();
+180         client_.stop();
+181         return status;
+182     }
+183     if (isNew) logLine("Захищене з'єднання: %.1f с", (millis() - started) / 1000.0f);
+184     // Відповідь 204 не має тіла, і getString() чекала б його до кінця тайм-ауту.
+185     if (status != HTTP_CODE_NO_CONTENT) answer = http_.getString();
+186     http_.end();
+187     return status;
+188 }
+
+
+ДОДАТОК Г. ЖУРНАЛ ПЕРЕВІРКИ
+
+Перевірка налаштувань пристрою:
+
+  1 01:14:48 set server_url http://host.wokwi.internal:8000
+  2 01:14:48 Помилка, server_url: адреса має починатися з https://
+  3 01:14:50 set door_minutes 0,5
+  4 01:14:50 Помилка, door_minutes: потрібне число
+  5 01:16:06 temp 4
+  6 01:16:06 Збережено: temp_offset
+  7 01:16:20 status
+  8 01:16:20 температура: 4.0 °C
+  9 01:16:20 вага: 0 г, код АЦП 0
+ 10 01:16:20 перегрівання: 0.01 °C·год
+ 11 01:16:20 сервер: на зв'язку, у черзі 0, втрачено 0
+ 12 01:16:20 вільна пам'ять: 179060 байтів
+
+Зупинка та повторний запуск системи:
+
+  1 01:14:55 4.4 °C, 60 %, двері зачинені, вага 0 г, у черзі 1
+  2 01:14:55 Захищене з'єднання: ERROR - Generic error
+  3 01:14:55 Немає відповіді сервера (код -1), повтор через 2 с
+  4 01:14:58 Захищене з'єднання: ERROR - Generic error
+  5 01:14:58 Немає відповіді сервера (код -1), повтор через 4 с
+  6 01:15:02 Захищене з'єднання: ERROR - Generic error
+  7 01:15:02 Немає відповіді сервера (код -1), повтор через 8 с
+  8 01:15:06 4.4 °C, 60 %, двері зачинені, вага 0 г, у черзі 2
+  9 01:15:11 Захищене з'єднання: ERROR - Generic error
+ 10 01:15:11 Немає відповіді сервера (код -1), повтор через 16 с
+ 11 01:15:16 4.4 °C, 60 %, двері зачинені, вага 0 г, у черзі 3
+ 12 01:15:27 4.4 °C, 60 %, двері зачинені, вага 0 г, у черзі 4
+ 13 01:15:42 4.4 °C, 60 %, двері зачинені, вага 0 г, у черзі 5
+ 14 01:15:52 Захищене з'єднання: 15.8 с
+ 15 01:15:52 Передано: прийнято 4, повторних 0
+ 16 01:15:52 Передано: прийнято 1, повторних 0
+ 17 01:15:56 4.4 °C, 60 %, двері зачинені, вага 0 г, у черзі 1
+ 18 01:15:56 Передано: прийнято 1, повторних 0
+
+Правило R-01: температуру піднято до 11,4 °C, поріг 1 хвилина:
+
+  1 01:17:07 4.0 °C, 60 %, двері зачинені, вага 0 г, у черзі 1
+  2 01:17:08 Передано: прийнято 1, повторних 0
+  3 01:17:18 10.7 °C, 60 %, двері зачинені, вага 0 г, у черзі 1
+  4 01:17:18 Передано: прийнято 1, повторних 0
+  5 01:18:13 ТРИВОГА: температура вища за норму
+  6 01:18:29 5.8 °C, 60 %, двері зачинені, вага 0 г, у черзі 1
+  7 01:18:30 Передано: прийнято 1, повторних 0
+  8 01:18:33 ПОДІЯ R-01: 11.4 °C
+  9 01:18:33 Подію передано на сервер
+ 10 01:18:40 4.1 °C, 60 %, двері зачинені, вага 0 г, у черзі 1
+ 11 01:18:40 Передано: прийнято 1, повторних 0
+
+Дані на сервері:
+
+  1 Останні вимірювання:
+  2   00:19:34 UTC  4.0 °C  60 %  двері зачинені  0 г
+  3   00:19:23 UTC  4.0 °C  60 %  двері зачинені  0 г
+  4   00:19:14 UTC  4.0 °C  60 %  двері зачинені  0 г
+  5   00:19:04 UTC  4.0 °C  60 %  двері зачинені  0 г
+  6   00:18:54 UTC  4.0 °C  60 %  двері зачинені  0 г
+  7
+  8 Події:
+  9   R-01  Температура перевищила норму, найвище значення 11,4 °C (пристрій)
+ 10   R-04  Строк придатності минув: Йогурт (сервер)
+ 11
+ 12 Пріоритети:
+ 13   100.0  Йогурт         Строк придатності минув 25.12.2026, перевірте продукт
+ 14    36.3  Молоко 2,5 %   Використати протягом 2 днів
+ 15    20.2  Яйця С1        Використати протягом тижня
+
+Бізнес-логіка:
+
+  1 1. Прострочений йогурт: використати не можна, лише списати:
+  2   POST /batches/9/consumptions -> 409
+  3     Партія неактивна або залишок менший за вказаний
+  4   POST /batches/9/consumptions -> 201
+  5   active -> expired (server)
+  6   expired -> discarded (user)
+  7
+  8 2. Використано 500 мл молока:
+  9   POST /batches/7/consumptions -> 201
+ 10   Залишок: 500 мл
+ 11
+ 12 3. Рецепти з наявних продуктів:
+ 13    28.2  Омлет: Збийте яйця з молоком, посоліть і смажте під кришкою 5 хвилин.
+ 14
+ 15 4. Статистика за місяць:
+ 16 {
+ 17   "since": "2026-11-26T00:20:13.050053Z",
+ 18   "until": "2026-12-26T00:20:13.050053Z",
+ 19   "temperature": {
+ 20     "minimum": 4.0,
+ 21     "maximum": 11.4,
+ 22     "average": 5.3,
+ 23     "excess_degree_hours": 0.12
+ 24   },
+ 25   "events": {
+ 26     "R-01": 1,
+ 27     "R-02": 0,
+ 28     "R-03": 0,
+ 29     "R-04": 1
+ 30   },
+ 31   "used_batches": 0.5,
+ 32   "discarded_batches": 1.0,
+ 33   "waste_percent": 66.7
+ 34 }
+
+Адміністрування:
+
+  1 1. Доступ лише для адміністратора:
+  2   GET /admin/settings -> 403
+  3     Дія доступна лише адміністратору
+  4
+  5 2. Зміна бізнес-логіки: вага строку придатності 50 -> 90:
+  6 Пріоритети до зміни:
+  7    36.3  Молоко 2,5 %   Використати протягом 2 днів
+  8    20.2  Яйця С1        Використати протягом тижня
+  9   PATCH /admin/settings -> 200
+ 10 Пріоритети після зміни:
+ 11    65.1  Молоко 2,5 %   Використати сьогодні
+ 12    36.2  Яйця С1        Використати протягом 2 днів
+ 13   PATCH /admin/settings -> 200
+ 14
+ 15 3. Блокування користувача:
+ 16   PATCH /admin/users/4 -> 200
+ 17   POST /auth/login -> 403
+ 18     Обліковий запис заблоковано
+ 19   PATCH /admin/users/4 -> 200
+ 20
+ 21 4. Експорт та імпорт довідників:
+ 22   GET /admin/export -> 200
+ 23     categories: 5
+ 24     ingredients: 6
+ 25     products: 3
+ 26     recipes: 4
+ 27   POST /admin/import -> 200
+ 28
+ 29 5. Резервні копії PostgreSQL:
+ 30   POST /admin/backups -> 201
+ 31     backup-20261226-002013-954002.dump  74586 байтів
+ 32     backup-20261225-233515-606566.dump  72534 байтів
+ 33     backup-20261225-233515-294752.dump  73084 байтів
+ 34   Користувача помилково видалено:
+ 35   DELETE /admin/users/4 -> 204
+ 36   Відновлення бази:
+ 37   POST /admin/backups/backup-20261226-002013-954002.dump/restore -> 200
+ 38   Користувач знову входить: user-dbe728@example.com
+ 39
+ 40 6. Журнал дій адміністраторів:
+ 41   2026-12-26T00:20:14  POST /api/v1/admin/backups/backup-20261226-002013-954002.dump/restore
+ 42   2026-12-26T00:20:13  POST /api/v1/admin/import
+ 43   2026-12-26T00:20:13  PATCH /api/v1/admin/users/4
+ 44   2026-12-26T00:20:13  PATCH /api/v1/admin/users/4
+ 45   2026-12-26T00:20:13  PATCH /api/v1/admin/settings
+ 46   2026-12-26T00:20:13  PATCH /api/v1/admin/settings
+ 47
+ 48 Усі відповіді сервера збігаються з очікуваними.

@@ -1,0 +1,21 @@
+# Захищений вхід у систему: HTTPS для користувачів і пристроїв.
+{
+	storage file_system "{$FRIDGE_HOME}/caddy"
+	skip_install_trust
+	auto_https disable_redirects
+	pki {
+		ca local {
+			name "Fridge System CA"
+		}
+	}
+}
+
+https://localhost:{$HTTPS_PORT}, https://host.wokwi.internal:{$HTTPS_PORT} {
+	bind {$BIND_ADDRESS}
+	tls internal
+	header Strict-Transport-Security "max-age=31536000"
+	request_body {
+		max_size 5MB
+	}
+	reverse_proxy 127.0.0.1:{$API_PORT}
+}
